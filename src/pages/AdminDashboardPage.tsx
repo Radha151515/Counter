@@ -1,0 +1,1204 @@
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeftRight,
+  Check,
+  Copy,
+  Download,
+  Eye,
+  FileText,
+  Loader2,
+  LogOut,
+  Printer,
+  Receipt,
+  RefreshCw,
+  Search,
+  Settings,
+  ShieldCheck,
+  X,
+  XCircle,
+} from 'lucide-react';
+import type { AdminDashboardData, AdminOrderRecord } from '../types';
+import { apiRequest, formatRupees, formatStatusLabel, getStatusColorClass } from '../lib/api';
+import { ReceiptModal } from '../components/ReceiptModal';
+
+interface AdminDashboardPageProps {
+  adminToken: string;
+  onAdminTokenChange: (token: string) => void;
+}
+
+type AdminTab = 'ORDERS' | 'SETTINGS' | 'AUDIT';
+type OrderFilter = 'ALL' | 'UPI_PENDING' | 'CASH_PENDING' | 'QUEUE' | 'COMPLETED' | 'FAILED';
+
+export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
+  adminToken,
+  onAdminTokenChange,
+}) => {
+  const [authStatusChecked, setAuthStatusChecked] = useState(false);
+  const [needsSetup, setNeedsSetup] = useState(false);
+  const [envPasswordConfigured, setEnvPasswordConfigured] = useState(false);
+
+  const [setupName, setSetupName] = useState('AVIRAJ Admin');
+  const [passwordInput, setPasswordInput] = useState('');
+  const [confirmPasswordInput, setConfirmPasswordInput] = useState('');
+
+  const [tab, setTab] = useState<AdminTab>('ORDERS');
+  const [orderFilter, setOrderFilter] = useState<OrderFilter>('ALL');
+  const [searchQuery, setSearchQuery] = useState('');
+
+  const [dashboard, setDashboard] = useState<AdminDashboardData | null>(null);
+  const [loading, setLoading] = useState(false);
+  const [actionBusyId, setActionBusyId] = useState<number | null>(null);
+  const [errorMsg, setErrorMsg] = useState('');
+  const [successMsg, setSuccessMsg] = useState('');
+
+  const [inspectOrder, setInspectOrder] = useState<AdminOrderRecord | null>(null);
+  const [assetPreview, setAssetPreview] = useState<{ url: string; mime: string; title: string } | null>(null);
+  const [rejectTarget, setRejectTarget] = useState<AdminOrderRecord | null>(null);
+  const [rejectReason, setRejectReason] = useState('');
+  const [receiptTarget, setReceiptTarget] = useState<AdminOrderRecord | null>(null);
+  const [copiedUpi, setCopiedUpi] = useState(false);
+
+  const [settingsForm, setSettingsForm] = useState({
+    price_per_sheet_rupees: 10,
+    max_file_size_mb: 5,
+    max_upload_files: 20,
+    max_copies: 50,
+    business_upi_id: '',
+    business_upi_name: 'AVIRAJ GYAN SETU',
+    upi_enabled: true,
+    cash_enabled: true,
+    selected_printer_name: 'Brother DCP-B7640DWB',
+    printer_connection_mode: 'WIFI' as 'USB' | 'WIFI',
+    default_print_mode: 'SIMPLEX' as 'SIMPLEX' | 'DUPLEX',
+    document_retention_hours: 24,
+  });
+  const [qrFile, setQrFile] = useState<File | null>(null);
+
+  const fetchDashboard = useCallback(async (token: string) => {
+    try {
+      const data = await apiRequest<AdminDashboardData>('/api/admin/dashboard', {}, { adminToken: token });
+      setDashboard(data);
+      setSettingsForm({
+        price_per_sheet_rupees: data.settings.price_per_sheet_paise / 100,
+        max_file_size_mb: data.settings.max_file_size_mb,
+        max_upload_files: data.settings.max_upload_files,
+        max_copies: data.settings.max_copies,
+        business_upi_id: data.settings.business_upi_id,
+        business_upi_name: data.settings.business_upi_name,
+        upi_enabled: data.settings.upi_enabled,
+        cash_enabled: data.settings.cash_enabled,
+        selected_printer_name: data.settings.selected_printer_name,
+        printer_connection_mode: data.settings.printer_connection_mode,
+        default_print_mode: data.settings.default_print_mode,
+        document_retention_hours: data.settings.document_retention_hours,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to load dashboard';
+      if (msg.includes('ADMIN_AUTH') || msg.includes('ADMIN_SESSION')) {
+        onAdminTokenChange('');
+        setDashboard(null);
+      } else {
+        setErrorMsg(msg);
+      }
+    }
+  }, [onAdminTokenChange]);
+
+  useEffect(() => {
+    apiRequest<{ needsSetup: boolean; envPasswordConfigured: boolean }>('/api/admin/auth/status')
+      .then((res) => {
+        setNeedsSetup(res.needsSetup);
+        setEnvPasswordConfigured(res.envPasswordConfigured);
+      })
+      .finally(() => setAuthStatusChecked(true));
+  }, []);
+
+  useEffect(() => {
+    if (!adminToken) return;
+    fetchDashboard(adminToken);
+    const interval = setInterval(() => fetchDashboard(adminToken), 10000);
+    return () => clearInterval(interval);
+  }, [adminToken, fetchDashboard]);
+
+  const handleFirstRunSetup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    if (passwordInput.length < 8) {
+      setErrorMsg('Admin password must be at least 8 characters long.');
+      return;
+    }
+    if (passwordInput !== confirmPasswordInput) {
+      setErrorMsg('Passwords do not match.');
+      return;
+    }
+
+    setLoading(true);
+    try {
+      const res = await apiRequest<{ token: string }>('/api/admin/auth/setup', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ full_name: setupName, password: passwordInput }),
+      });
+      setNeedsSetup(false);
+      setPasswordInput('');
+      setConfirmPasswordInput('');
+      onAdminTokenChange(res.token);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Admin setup failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    setLoading(true);
+    try {
+      const res = await apiRequest<{ token: string }>('/api/admin/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: passwordInput }),
+      });
+      setPasswordInput('');
+      onAdminTokenChange(res.token);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Login failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const openSecureAsset = async (kind: 'SCREENSHOT' | 'PRINT_PDF', order: AdminOrderRecord) => {
+    setErrorMsg('');
+    setActionBusyId(order.id);
+    try {
+      const res = await apiRequest<{ url: string; mime: string }>(
+        `/api/admin/orders/${order.id}/asset-token?kind=${kind}`,
+        {},
+        { adminToken },
+      );
+      setAssetPreview({
+        url: res.url,
+        mime: res.mime,
+        title: `${kind === 'SCREENSHOT' ? 'Payment Screenshot' : 'Generated A4 Print PDF'} — ${order.order_code}`,
+      });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not open secure asset');
+    } finally {
+      setActionBusyId(null);
+    }
+  };
+
+  const runOrderMutation = async (orderId: number, path: string, body: unknown, okMessage: string) => {
+    setErrorMsg('');
+    setSuccessMsg('');
+    setActionBusyId(orderId);
+    try {
+      await apiRequest(
+        path,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body),
+        },
+        { adminToken },
+      );
+      setSuccessMsg(okMessage);
+      await fetchDashboard(adminToken);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Action failed');
+    } finally {
+      setActionBusyId(null);
+    }
+  };
+
+  const handleSaveSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    setSuccessMsg('');
+    setLoading(true);
+    try {
+      await apiRequest(
+        '/api/admin/settings',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(settingsForm),
+        },
+        { adminToken },
+      );
+      setSuccessMsg('Counter settings updated successfully.');
+      await fetchDashboard(adminToken);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save settings');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleUploadQr = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!qrFile) return;
+    setErrorMsg('');
+    setSuccessMsg('');
+    setLoading(true);
+    try {
+      const form = new FormData();
+      form.append('qr_image', qrFile);
+      await apiRequest('/api/admin/upload-business-qr', { method: 'POST', body: form }, { adminToken });
+      setQrFile(null);
+      setSuccessMsg('Official Business UPI QR image updated.');
+      await fetchDashboard(adminToken);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'QR upload failed');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const filteredOrders = useMemo(() => {
+    const orders = dashboard?.orders || [];
+    const q = searchQuery.trim().toLowerCase();
+    return orders.filter((o) => {
+      if (orderFilter === 'UPI_PENDING' && !['SCREENSHOT_SUBMITTED', 'ADMIN_VERIFICATION_PENDING'].includes(o.payment_status)) {
+        return false;
+      }
+      if (orderFilter === 'CASH_PENDING' && o.payment_status !== 'CASH_PENDING') {
+        return false;
+      }
+      if (orderFilter === 'QUEUE' && !['PRINT_QUEUED', 'PRINTING', 'SPOOLER_SUBMITTED'].includes(o.print_status)) {
+        return false;
+      }
+      if (orderFilter === 'COMPLETED' && o.print_status !== 'COMPLETED') {
+        return false;
+      }
+      if (orderFilter === 'FAILED' && o.print_status !== 'FAILED') {
+        return false;
+      }
+      if (!q) return true;
+      return (
+        o.order_code.toLowerCase().includes(q) ||
+        (o.customer_name || '').toLowerCase().includes(q) ||
+        (o.customer_mobile || '').toLowerCase().includes(q) ||
+        (o.upi_utr_reference || '').toLowerCase().includes(q)
+      );
+    });
+  }, [dashboard?.orders, orderFilter, searchQuery]);
+
+  if (!authStatusChecked) {
+    return (
+      <div className="py-16 flex justify-center">
+        <Loader2 className="w-6 h-6 animate-spin text-royalblue" />
+      </div>
+    );
+  }
+
+  // First-Run Setup or Sign-In Screen
+  if (!adminToken) {
+    return (
+      <main className="max-w-md mx-auto px-4 py-12">
+        <div className="bg-white border border-slate-200 rounded-xl p-6 sm:p-7 space-y-5">
+          <div className="space-y-1">
+            <p className="text-xs font-semibold text-saffron">AVIRAJ GYAN SETU · Admin Access</p>
+            <h1 className="text-xl font-extrabold text-royalblue">
+              {needsSetup ? 'Set Up Counter Admin Account' : 'Admin Dashboard Sign In'}
+            </h1>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              {needsSetup
+                ? 'First-time setup: create your Admin password (stored securely on the server with scrypt hashing). You can also override it anytime via ADMIN_PASSWORD in server secrets.'
+                : envPasswordConfigured
+                  ? 'Enter the ADMIN_PASSWORD configured in your server environment.'
+                  : 'Enter your Admin password to manage UPI verification, Cash orders, and settings.'}
+            </p>
+          </div>
+
+          {errorMsg && (
+            <div role="alert" className="bg-red-50 border border-red-200 text-red-800 px-3.5 py-2.5 rounded-lg text-xs font-medium">
+              {errorMsg}
+            </div>
+          )}
+
+          {needsSetup ? (
+            <form onSubmit={handleFirstRunSetup} className="space-y-4 text-sm">
+              <div>
+                <label htmlFor="admin-name" className="block font-medium text-slate-700 mb-1">
+                  Admin Name
+                </label>
+                <input
+                  id="admin-name"
+                  type="text"
+                  required
+                  value={setupName}
+                  onChange={(e) => setSetupName(e.target.value)}
+                  className="w-full border border-slate-300 rounded-lg px-3.5 py-2 focus:outline-none focus:border-royalblue"
+                />
+              </div>
+              <div>
+                <label htmlFor="setup-pass" className="block font-medium text-slate-700 mb-1">
+                  Create Password (min 8 characters)
+                </label>
+                <input
+                  id="setup-pass"
+                  type="password"
+                  required
+                  minLength={8}
+                  value={passwordInput}
+                  onChange={(e) => setPasswordInput(e.target.value)}
+                  className="w-full border border-slate-300 rounded-lg px-3.5 py-2 focus:outline-none focus:border-royalblue"
+                />
+              </div>
+              <div>
+                <label htmlFor="setup-pass-confirm" className="block font-medium text-slate-700 mb-1">
+                  Confirm Password
+                </label>
+                <input
+                  id="setup-pass-confirm"
+                  type="password"
+                  required
+                  minLength={8}
+                  value={confirmPasswordInput}
+                  onChange={(e) => setConfirmPasswordInput(e.target.value)}
+                  className="w-full border border-slate-300 rounded-lg px-3.5 py-2 focus:outline-none focus:border-royalblue"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full bg-royalblue hover:bg-royalblue-dark disabled:opacity-60 text-white font-semibold py-2.5 rounded-lg transition-colors cursor-pointer"
+              >
+                {loading ? 'Creating Admin Account...' : 'Save Admin Password & Open Dashboard'}
+              </button>
+            </form>
+          ) : (
+            <form onSubmit={handleLogin} className="space-y-4 text-sm">
+              <div>
+                <label htmlFor="login-pass" className="block font-medium text-slate-700 mb-1">
+                  Admin Password
+                </label>
+                <input
+                  id="login-pass"
+                  type="password"
+                  required
+                  value={passwordInput}
+                  onChange={(e) => setPasswordInput(e.target.value)}
+                  className="w-full border border-slate-300 rounded-lg px-3.5 py-2 focus:outline-none focus:border-royalblue"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={loading}
+                className="w-full bg-royalblue hover:bg-royalblue-dark disabled:opacity-60 text-white font-semibold py-2.5 rounded-lg transition-colors cursor-pointer"
+              >
+                {loading ? 'Verifying...' : 'Sign In'}
+              </button>
+            </form>
+          )}
+        </div>
+      </main>
+    );
+  }
+
+  const s = dashboard?.summary;
+  const agent = dashboard?.agent;
+
+  return (
+    <main className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
+      {/* Workspace Toolbar */}
+      <div className="flex flex-wrap items-center justify-between gap-4 border-b border-slate-200 pb-4">
+        <div className="space-y-0.5">
+          <h1 className="text-xl font-extrabold text-royalblue tracking-tight">
+            Payment &amp; Print Management Console
+          </h1>
+          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+            <span>Signed in as {dashboard?.admin.name || 'Admin'}</span>
+            <span aria-hidden="true">·</span>
+            <span className={agent?.online ? 'text-emerald-700 font-semibold' : 'text-red-700 font-semibold'}>
+              Windows Print Agent: {agent?.online ? `Online (${agent.printer_name})` : 'Offline — Approved jobs queued'}
+            </span>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {/* Segmented View Controls */}
+          <div className="inline-flex items-center p-1 bg-slate-200/70 rounded-lg text-xs font-semibold">
+            {(['ORDERS', 'SETTINGS', 'AUDIT'] as AdminTab[]).map((t) => (
+              <button
+                key={t}
+                type="button"
+                onClick={() => setTab(t)}
+                className={`px-3 py-1.5 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  tab === t ? 'bg-white text-royalblue shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {t === 'ORDERS' ? 'Orders & Verification' : t === 'SETTINGS' ? 'Settings & UPI QR' : 'Audit Logs'}
+              </button>
+            ))}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => fetchDashboard(adminToken)}
+            className="p-2 text-slate-600 hover:text-royalblue bg-white border border-slate-200 rounded-lg cursor-pointer"
+            title="Refresh dashboard"
+          >
+            <RefreshCw className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              onAdminTokenChange('');
+              setDashboard(null);
+            }}
+            className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-red-700 bg-white border border-slate-200 hover:bg-red-50 rounded-lg cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            Sign Out
+          </button>
+        </div>
+      </div>
+
+      {errorMsg && (
+        <div role="alert" className="bg-red-50 border border-red-200 text-red-800 px-4 py-3 rounded-lg text-sm font-medium">
+          {errorMsg}
+        </div>
+      )}
+      {successMsg && (
+        <div role="status" className="bg-emerald-50 border border-emerald-200 text-emerald-900 px-4 py-3 rounded-lg text-sm font-semibold">
+          {successMsg}
+        </div>
+      )}
+
+      {/* 8 Summary KPI Strip */}
+      <section className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+        {[
+          { label: "Today's Total Orders", value: String(s?.todaysOrders ?? 0) },
+          { label: 'UPI Payments Received', value: formatRupees(s?.upiReceivedPaise ?? 0) },
+          { label: 'Cash Payments Received', value: formatRupees(s?.cashReceivedPaise ?? 0) },
+          { label: 'Pending Payments', value: String(s?.pendingPayments ?? 0) },
+          { label: 'Total Printing Sheets', value: String(s?.totalSheets ?? 0) },
+          { label: 'Total Revenue', value: formatRupees(s?.totalRevenuePaise ?? 0) },
+          { label: 'Completed Prints', value: String(s?.completedPrints ?? 0) },
+          { label: 'Failed Prints', value: String(s?.failedPrints ?? 0) },
+        ].map((metric) => (
+          <div key={metric.label} className="bg-white border border-slate-200 rounded-xl px-4 py-3.5">
+            <p className="text-xs text-slate-500">{metric.label}</p>
+            <p className="text-xl font-extrabold font-mono tabular-nums text-royalblue mt-1">{metric.value}</p>
+          </div>
+        ))}
+      </section>
+
+      {/* ORDERS TAB */}
+      {tab === 'ORDERS' && (
+        <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="p-4 border-b border-slate-200 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg text-xs font-medium">
+              {(
+                [
+                  ['ALL', 'All Orders'],
+                  ['UPI_PENDING', 'UPI Pending Verify'],
+                  ['CASH_PENDING', 'Cash Pending'],
+                  ['QUEUE', 'Print Queue'],
+                  ['COMPLETED', 'Completed'],
+                  ['FAILED', 'Failed'],
+                ] as Array<[OrderFilter, string]>
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => setOrderFilter(key)}
+                  className={`px-2.5 py-1.5 rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    orderFilter === key ? 'bg-white text-royalblue font-semibold shadow-xs' : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            <div className="relative w-full sm:w-64">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search Order ID, name, UTR..."
+                className="w-full pl-9 pr-3 py-1.5 text-sm border border-slate-300 rounded-lg focus:outline-none focus:border-royalblue"
+              />
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            {filteredOrders.length === 0 ? (
+              <div className="p-12 text-center text-sm text-slate-500">
+                No matching print orders yet. Customer uploads from the Print Counter will appear here in real time.
+              </div>
+            ) : (
+              <table className="w-full text-left text-xs sm:text-sm border-collapse">
+                <thead className="bg-slate-50 text-slate-600 font-semibold border-b border-slate-200 text-xs">
+                  <tr>
+                    <th className="py-3 px-4">Order ID &amp; Time</th>
+                    <th className="py-3 px-4">Customer</th>
+                    <th className="py-3 px-4">Documents &amp; Sheets</th>
+                    <th className="py-3 px-4 text-right">Amount</th>
+                    <th className="py-3 px-4">Payment Mode &amp; Status</th>
+                    <th className="py-3 px-4">Print Status</th>
+                    <th className="py-3 px-4">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {filteredOrders.map((o) => {
+                    const isBusy = actionBusyId === o.id;
+                    const awaitingUpiVerify = ['SCREENSHOT_SUBMITTED', 'ADMIN_VERIFICATION_PENDING'].includes(
+                      o.payment_status,
+                    );
+                    const awaitingCash = o.payment_status === 'CASH_PENDING';
+                    const canRetryPrint =
+                      o.print_status === 'FAILED' &&
+                      ['PAYMENT_APPROVED', 'CASH_RECEIVED'].includes(o.payment_status);
+
+                    return (
+                      <tr key={o.id} className="hover:bg-slate-50/70 align-top">
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <div className="font-mono font-bold text-royalblue tabular-nums">{o.order_code}</div>
+                          <div className="text-xs text-slate-500 tabular-nums mt-0.5">
+                            {new Date(o.created_at).toLocaleString('en-IN')}
+                          </div>
+                        </td>
+
+                        <td className="py-3 px-4">
+                          <div className="font-medium text-slate-900">{o.customer_name || 'Walk-in Customer'}</div>
+                          <div className="text-xs text-slate-500 font-mono tabular-nums">
+                            {o.customer_mobile || 'No mobile'}
+                          </div>
+                        </td>
+
+                        <td className="py-3 px-4 max-w-xs">
+                          <div className="font-mono tabular-nums text-xs font-semibold text-slate-800">
+                            {o.total_a4_sheets} A4 × {o.copies} copies · {formatRupees(o.rate_per_sheet_paise)}/sheet
+                          </div>
+                          <div className="text-xs text-slate-500 truncate mt-0.5">
+                            {o.items.map((it) => it.display_name).join(', ')}
+                          </div>
+                        </td>
+
+                        <td className="py-3 px-4 text-right whitespace-nowrap font-mono font-bold text-saffron tabular-nums">
+                          {formatRupees(o.total_amount_paise)}
+                        </td>
+
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <div className="text-xs text-slate-700 font-medium">
+                            {o.payment_mode === 'UPI_QR' ? 'UPI QR (Free)' : o.payment_mode === 'CASH' ? 'Cash' : 'Unselected'}
+                          </div>
+                          <div className={`text-xs mt-0.5 ${getStatusColorClass(o.payment_status)}`}>
+                            {formatStatusLabel(o.payment_status)}
+                          </div>
+                          {o.upi_utr_reference && (
+                            <div className="text-[11px] font-mono text-slate-500 mt-0.5">
+                              UTR: {o.upi_utr_reference}
+                            </div>
+                          )}
+                          {o.verified_by_admin && (
+                            <div className="text-[11px] text-slate-500 mt-0.5">
+                              By: {o.verified_by_admin}
+                            </div>
+                          )}
+                        </td>
+
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          <div className={`text-xs ${getStatusColorClass(o.print_status)}`}>
+                            {formatStatusLabel(o.print_status)}
+                          </div>
+                          {o.print_error_message && (
+                            <div className="text-[11px] text-red-600 max-w-[180px] whitespace-normal mt-0.5">
+                              {o.print_error_message}
+                            </div>
+                          )}
+                        </td>
+
+                        <td className="py-3 px-4">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => setInspectOrder(o)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md whitespace-nowrap cursor-pointer"
+                            >
+                              <FileText className="w-3.5 h-3.5" />
+                              View Order
+                            </button>
+
+                            {o.latest_proof && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() => openSecureAsset('SCREENSHOT', o)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-royalblue bg-white border border-royalblue/40 hover:bg-blue-50 rounded-md whitespace-nowrap cursor-pointer"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                                View Screenshot
+                              </button>
+                            )}
+
+                            {awaitingUpiVerify && (
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() =>
+                                    runOrderMutation(
+                                      o.id,
+                                      `/api/admin/orders/${o.id}/verify-payment-and-print`,
+                                      {},
+                                      `Payment verified & print queued for ${o.order_code}.`,
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 rounded-md whitespace-nowrap cursor-pointer"
+                                >
+                                  <ShieldCheck className="w-3.5 h-3.5" />
+                                  VERIFY PAYMENT &amp; PRINT
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => {
+                                    setRejectTarget(o);
+                                    setRejectReason('');
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-60 rounded-md whitespace-nowrap cursor-pointer"
+                                >
+                                  <XCircle className="w-3.5 h-3.5" />
+                                  Reject
+                                </button>
+                              </>
+                            )}
+
+                            {awaitingCash && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  runOrderMutation(
+                                    o.id,
+                                    `/api/admin/orders/${o.id}/received-cash-and-print`,
+                                    {},
+                                    `Cash received & print queued for ${o.order_code}.`,
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-bold text-white bg-saffron hover:bg-saffron-dark disabled:opacity-60 rounded-md whitespace-nowrap cursor-pointer"
+                              >
+                                <Check className="w-3.5 h-3.5" />
+                                RECEIVED CASH &amp; PRINT
+                              </button>
+                            )}
+
+                            {canRetryPrint && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  runOrderMutation(
+                                    o.id,
+                                    `/api/admin/orders/${o.id}/retry-print`,
+                                    {},
+                                    `Re-queued failed print for ${o.order_code}.`,
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded-md whitespace-nowrap cursor-pointer"
+                              >
+                                <Printer className="w-3.5 h-3.5" />
+                                Retry Print
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => setReceiptTarget(o)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded-md whitespace-nowrap cursor-pointer"
+                            >
+                              <Receipt className="w-3.5 h-3.5" />
+                              Receipt
+                            </button>
+
+                            {!o.cancelled_at && !['PRINTING', 'SPOOLER_SUBMITTED', 'COMPLETED'].includes(o.print_status) && (
+                              <button
+                                type="button"
+                                disabled={isBusy}
+                                onClick={() =>
+                                  runOrderMutation(
+                                    o.id,
+                                    `/api/admin/orders/${o.id}/cancel`,
+                                    {},
+                                    `Order ${o.order_code} cancelled.`,
+                                  )
+                                }
+                                className="text-xs font-medium text-red-600 hover:underline px-1.5 py-1 whitespace-nowrap cursor-pointer"
+                              >
+                                Cancel
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
+          </div>
+        </section>
+      )}
+
+      {/* SETTINGS & OFFICIAL STATIC UPI QR TAB */}
+      {tab === 'SETTINGS' && (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+          <form
+            onSubmit={handleSaveSettings}
+            className="lg:col-span-7 bg-white border border-slate-200 rounded-xl p-6 space-y-5 text-sm"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 pb-3">
+              <h2 className="text-base font-bold text-royalblue flex items-center gap-2">
+                <Settings className="w-4 h-4 text-saffron" />
+                Pricing, Payment &amp; Brother Printer Settings
+              </h2>
+              <span className="text-xs text-slate-500">100% Free UPI QR · No Gateway Fees</span>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Price Per A4 Sheet (₹)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={500}
+                  step={1}
+                  value={settingsForm.price_per_sheet_rupees}
+                  onChange={(e) => setSettingsForm({ ...settingsForm, price_per_sheet_rupees: Number(e.target.value) })}
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 font-mono tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Max File Size (MB)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={25}
+                  value={settingsForm.max_file_size_mb}
+                  onChange={(e) => setSettingsForm({ ...settingsForm, max_file_size_mb: Number(e.target.value) })}
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 font-mono tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Max Upload Files Per Order
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={settingsForm.max_upload_files}
+                  onChange={(e) => setSettingsForm({ ...settingsForm, max_upload_files: Number(e.target.value) })}
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 font-mono tabular-nums"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Max Copies Per Order
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={200}
+                  value={settingsForm.max_copies}
+                  onChange={(e) => setSettingsForm({ ...settingsForm, max_copies: Number(e.target.value) })}
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 font-mono tabular-nums"
+                />
+              </div>
+
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Business UPI ID (Displayed on Customer Checkout)
+                </label>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    value={settingsForm.business_upi_id}
+                    onChange={(e) => setSettingsForm({ ...settingsForm, business_upi_id: e.target.value })}
+                    placeholder="e.g. avirajgyansetu@okaxis"
+                    className="flex-1 border border-slate-300 rounded-lg px-3 py-2 font-mono"
+                  />
+                  {settingsForm.business_upi_id && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await navigator.clipboard.writeText(settingsForm.business_upi_id);
+                        setCopiedUpi(true);
+                        setTimeout(() => setCopiedUpi(false), 2000);
+                      }}
+                      className="px-3 py-2 text-xs font-semibold border border-slate-300 rounded-lg hover:bg-slate-50 cursor-pointer inline-flex items-center gap-1"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      {copiedUpi ? 'Copied' : 'Copy'}
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Target Windows Printer Name
+                </label>
+                <input
+                  type="text"
+                  value={settingsForm.selected_printer_name}
+                  onChange={(e) => setSettingsForm({ ...settingsForm, selected_printer_name: e.target.value })}
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Brother DCP-B7640DWB Connection
+                </label>
+                <select
+                  value={settingsForm.printer_connection_mode}
+                  onChange={(e) =>
+                    setSettingsForm({ ...settingsForm, printer_connection_mode: e.target.value as 'USB' | 'WIFI' })
+                  }
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white"
+                >
+                  <option value="WIFI">Wi-Fi Network Printer</option>
+                  <option value="USB">USB Cable Connection</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Default Print Mode
+                </label>
+                <select
+                  value={settingsForm.default_print_mode}
+                  onChange={(e) =>
+                    setSettingsForm({ ...settingsForm, default_print_mode: e.target.value as 'SIMPLEX' | 'DUPLEX' })
+                  }
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white"
+                >
+                  <option value="SIMPLEX">Single-Sided (Simplex)</option>
+                  <option value="DUPLEX">Double-Sided (Duplex)</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Document Retention (Hours)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={720}
+                  value={settingsForm.document_retention_hours}
+                  onChange={(e) => setSettingsForm({ ...settingsForm, document_retention_hours: Number(e.target.value) })}
+                  className="w-full border border-slate-300 rounded-lg px-3 py-2 font-mono tabular-nums"
+                />
+              </div>
+
+              <div className="sm:col-span-2 flex flex-wrap items-center gap-6 pt-2">
+                <label className="inline-flex items-center gap-2 text-sm font-medium text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settingsForm.upi_enabled}
+                    onChange={(e) => setSettingsForm({ ...settingsForm, upi_enabled: e.target.checked })}
+                  />
+                  Enable Static UPI QR Payment
+                </label>
+                <label className="inline-flex items-center gap-2 text-sm font-medium text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={settingsForm.cash_enabled}
+                    onChange={(e) => setSettingsForm({ ...settingsForm, cash_enabled: e.target.checked })}
+                  />
+                  Enable Cash at Counter
+                </label>
+              </div>
+            </div>
+
+            <button
+              type="submit"
+              disabled={loading}
+              className="bg-royalblue hover:bg-royalblue-dark disabled:opacity-60 text-white font-semibold px-5 py-2.5 rounded-lg transition-colors cursor-pointer"
+            >
+              {loading ? 'Saving...' : 'Save Counter Settings'}
+            </button>
+          </form>
+
+          {/* Right column: Official Static UPI QR Upload + Agent Configuration Status */}
+          <div className="lg:col-span-5 space-y-6">
+            <form onSubmit={handleUploadQr} className="bg-white border border-slate-200 rounded-xl p-6 space-y-4 text-sm">
+              <h2 className="text-base font-bold text-royalblue">Official Static Business UPI QR</h2>
+
+              {dashboard?.settings.has_business_qr && dashboard.settings.business_qr_url ? (
+                <div className="text-center space-y-2.5 bg-slate-50 border border-slate-200 rounded-lg p-4">
+                  <img
+                    src={dashboard.settings.business_qr_url}
+                    alt="Current Official Business UPI QR"
+                    referrerPolicy="no-referrer"
+                    className="w-48 h-48 object-contain mx-auto bg-white p-2 rounded border border-slate-200"
+                  />
+                  <a
+                    href={dashboard.settings.business_qr_url}
+                    download="AVIRAJ-UPI-QR.png"
+                    className="inline-flex items-center gap-1.5 text-xs font-semibold text-royalblue hover:underline"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Download Current QR
+                  </a>
+                </div>
+              ) : (
+                <div className="bg-amber-50 border border-amber-200 rounded-lg p-3.5 text-xs text-amber-900 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <span>No official UPI QR image uploaded yet. Upload your GPay/PhonePe/Paytm/Bank QR (JPG or PNG).</span>
+                </div>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1">
+                  Upload / Replace QR Image (JPG or PNG · Max 5 MB)
+                </label>
+                <input
+                  type="file"
+                  accept=".jpg,.jpeg,.png"
+                  required
+                  onChange={(e) => setQrFile(e.target.files?.[0] || null)}
+                  className="block w-full text-xs border border-slate-300 rounded-lg p-2 bg-white"
+                />
+              </div>
+
+              <button
+                type="submit"
+                disabled={loading || !qrFile}
+                className="w-full bg-saffron hover:bg-saffron-dark disabled:opacity-60 text-white font-semibold py-2.5 rounded-lg transition-colors cursor-pointer"
+              >
+                Upload Official Business QR
+              </button>
+            </form>
+
+            <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3 text-xs">
+              <h3 className="text-sm font-bold text-royalblue">Windows 10 Local Print Agent Status</h3>
+              <p className="text-slate-600 leading-relaxed">
+                Agent Token Configured on Server:{' '}
+                <strong className={dashboard?.agent_token_configured ? 'text-emerald-700' : 'text-amber-700'}>
+                  {dashboard?.agent_token_configured ? 'Yes (PRINT_AGENT_TOKEN set)' : 'Not configured yet'}
+                </strong>
+              </p>
+              {!dashboard?.agent_token_configured && (
+                <p className="text-slate-600 leading-relaxed">
+                  Set <code className="font-mono bg-slate-100 px-1 py-0.5 rounded">PRINT_AGENT_TOKEN</code> in server environment secrets and match it in <code className="font-mono bg-slate-100 px-1 py-0.5 rounded">print-agent/.env</code> on your Windows 10 shop PC to connect Brother DCP-B7640DWB.
+                </p>
+              )}
+              <p className="text-slate-500">
+                Last Heartbeat:{' '}
+                <span className="font-mono tabular-nums">
+                  {agent?.last_seen_at ? new Date(agent.last_seen_at).toLocaleString('en-IN') : 'Never connected'}
+                </span>
+              </p>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* AUDIT LOGS TAB */}
+      {tab === 'AUDIT' && (
+        <section className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs border-collapse">
+              <thead className="bg-slate-50 border-b border-slate-200 font-semibold text-slate-600">
+                <tr>
+                  <th className="py-3 px-4">Timestamp</th>
+                  <th className="py-3 px-4">Actor</th>
+                  <th className="py-3 px-4">Action</th>
+                  <th className="py-3 px-4">Order ID</th>
+                  <th className="py-3 px-4">Details</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-200">
+                {(dashboard?.audit_logs || []).map((log) => (
+                  <tr key={log.id} className="hover:bg-slate-50">
+                    <td className="py-2.5 px-4 font-mono tabular-nums whitespace-nowrap text-slate-600">
+                      {new Date(log.created_at).toLocaleString('en-IN')}
+                    </td>
+                    <td className="py-2.5 px-4 font-medium text-slate-800 whitespace-nowrap">
+                      {log.actor_type} · {log.actor_identifier}
+                    </td>
+                    <td className="py-2.5 px-4 font-mono text-royalblue font-semibold whitespace-nowrap">
+                      {log.action}
+                    </td>
+                    <td className="py-2.5 px-4 font-mono tabular-nums text-slate-600">
+                      {log.order_id ?? '—'}
+                    </td>
+                    <td className="py-2.5 px-4 font-mono text-[11px] text-slate-600 break-all">
+                      {log.details_json}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* ORDER INSPECT & AADHAAR SWAP MODAL */}
+      {inspectOrder && (
+        <div className="fixed inset-0 z-50 bg-slate-900/55 flex items-center justify-center p-4" role="dialog" aria-modal="true">
+          <div className="bg-white rounded-xl border border-slate-200 max-w-lg w-full overflow-hidden shadow-xl">
+            <div className="flex items-center justify-between px-5 py-3.5 bg-royalblue text-white">
+              <span className="font-semibold text-sm font-mono">Order {inspectOrder.order_code}</span>
+              <button
+                type="button"
+                onClick={() => setInspectOrder(null)}
+                className="p-1 hover:bg-white/15 rounded cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4 text-sm">
+              <div className="space-y-2">
+                {inspectOrder.items.map((it, idx) => (
+                  <div
+                    key={it.id || idx}
+                    className="flex items-center justify-between gap-3 border border-slate-200 rounded-lg px-3.5 py-2.5"
+                  >
+                    <div>
+                      <p className="font-semibold text-slate-900">{it.display_name}</p>
+                      <p className="text-xs text-slate-500 font-mono tabular-nums">
+                        {it.actual_a4_sheets} A4 Sheet(s) · {it.doc_category}
+                      </p>
+                    </div>
+                    {it.doc_category === 'AADHAAR_PAIR' &&
+                      it.id &&
+                      !['PRINT_QUEUED', 'PRINTING', 'SPOOLER_SUBMITTED', 'COMPLETED'].includes(
+                        inspectOrder.print_status,
+                      ) && (
+                        <button
+                          type="button"
+                          disabled={actionBusyId === inspectOrder.id}
+                          onClick={() =>
+                            runOrderMutation(
+                              inspectOrder.id,
+                              `/api/admin/orders/${inspectOrder.id}/swap-aadhaar`,
+                              { item_id: it.id },
+                              'Swapped Aadhaar Front & Back and rebuilt the single-sheet A4 PDF.',
+                            )
+                          }
+                          className="inline-flex items-center gap-1.5 text-xs font-semibold text-saffron border border-saffron/40 hover:bg-orange-50 px-2.5 py-1.5 rounded-md cursor-pointer"
+                        >
+                          <ArrowLeftRight className="w-3.5 h-3.5" />
+                          Swap Front / Back
+                        </button>
+                      )}
+                  </div>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => openSecureAsset('PRINT_PDF', inspectOrder)}
+                className="w-full bg-royalblue hover:bg-royalblue-dark text-white font-semibold py-2.5 rounded-lg cursor-pointer"
+              >
+                Preview Generated Print A4 PDF (120s Secure Link)
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* SECURE 120s ASSET PREVIEW MODAL */}
+      {assetPreview && (
+        <div className="fixed inset-0 z-50 bg-slate-900/65 flex items-center justify-center p-4" role="dialog" aria-modal="true">
+          <div className="bg-white rounded-xl border border-slate-200 max-w-4xl w-full overflow-hidden shadow-2xl">
+            <div className="flex items-center justify-between px-5 py-3.5 bg-royalblue text-white">
+              <span className="font-semibold text-sm truncate pr-4">{assetPreview.title}</span>
+              <button
+                type="button"
+                onClick={() => setAssetPreview(null)}
+                className="p-1 hover:bg-white/15 rounded cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-4 bg-slate-100">
+              {assetPreview.mime === 'application/pdf' ? (
+                <iframe
+                  src={assetPreview.url}
+                  title={assetPreview.title}
+                  className="w-full h-[72vh] rounded-lg border border-slate-300 bg-white"
+                />
+              ) : (
+                <img
+                  src={assetPreview.url}
+                  alt={assetPreview.title}
+                  referrerPolicy="no-referrer"
+                  className="max-h-[72vh] mx-auto rounded-lg border border-slate-300 bg-white object-contain"
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* REJECT PAYMENT REASON MODAL */}
+      {rejectTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/55 flex items-center justify-center p-4" role="dialog" aria-modal="true">
+          <div className="bg-white rounded-xl border border-slate-200 max-w-md w-full p-5 space-y-4 shadow-xl">
+            <h3 className="text-base font-bold text-red-700">
+              Reject Payment — {rejectTarget.order_code}
+            </h3>
+            <p className="text-xs text-slate-600">
+              Enter the exact rejection reason. The customer will see this reason and can upload a corrected screenshot.
+            </p>
+            <textarea
+              rows={3}
+              value={rejectReason}
+              onChange={(e) => setRejectReason(e.target.value)}
+              placeholder="e.g., Payment not received in bank account / Screenshot unclear / Amount mismatch"
+              className="w-full border border-slate-300 rounded-lg p-3 text-sm focus:outline-none focus:border-red-600"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setRejectTarget(null)}
+                className="px-4 py-2 text-xs font-semibold text-slate-700 border border-slate-300 rounded-lg cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={!rejectReason.trim() || actionBusyId === rejectTarget.id}
+                onClick={async () => {
+                  const target = rejectTarget;
+                  setRejectTarget(null);
+                  await runOrderMutation(
+                    target.id,
+                    `/api/admin/orders/${target.id}/reject-payment`,
+                    { reason: rejectReason.trim() },
+                    `Payment rejected for ${target.order_code}.`,
+                  );
+                }}
+                className="px-4 py-2 text-xs font-semibold text-white bg-red-600 hover:bg-red-700 disabled:opacity-60 rounded-lg cursor-pointer"
+              >
+                Confirm Rejection
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {receiptTarget && (
+        <ReceiptModal order={receiptTarget} items={receiptTarget.items} onClose={() => setReceiptTarget(null)} />
+      )}
+    </main>
+  );
+};

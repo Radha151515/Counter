@@ -1,0 +1,6 @@
+{
+  "name": "AVIRAJ Counter — QR Print & Free UPI/Cash System",
+  "description": "Standalone QR document print counter for AVIRAJ GYAN SETU with automatic A4 page counting, Aadhaar Front+Back single-sheet formatting, ₹10/sheet billing, 100% free static UPI QR + screenshot verification, one-click Cash & Print, Admin Dashboard, and Windows 10 Brother DCP-B7640DWB Local Print Agent.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
