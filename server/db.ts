@@ -16,6 +16,10 @@ db.pragma('busy_timeout = 5000');
 const migrationFiles = [
   './db/migrations/001_aviraj_counter_init.sql',
   './db/migrations/002_epson_l8050_pvc_preset.sql',
+  './db/migrations/003_dual_printer_diagnostics.sql',
+  './db/migrations/004_printing_photocopy_accounting.sql',
+  './db/migrations/005_important_document_library.sql',
+  './db/migrations/006_universal_print_monitor.sql',
 ];
 for (const rel of migrationFiles) {
   const migrationSql = fs.readFileSync(path.resolve(rel), 'utf8');
@@ -42,11 +46,40 @@ ensureColumn('counter_settings', 'pvc_manual_duplex_confirm', 'INTEGER NOT NULL 
 ensureColumn('counter_settings', 'pvc_tray_verified', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('counter_settings', 'pvc_preferred_default', 'INTEGER NOT NULL DEFAULT 1');
 
+// Additive columns on counter_settings for Brother A4 & Public Counter QR URL
+ensureColumn('counter_settings', 'public_counter_url', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('counter_settings', 'brother_paper_size', "TEXT NOT NULL DEFAULT 'A4'");
+ensureColumn('counter_settings', 'brother_orientation', "TEXT NOT NULL DEFAULT 'PORTRAIT'");
+ensureColumn('counter_settings', 'brother_print_quality', "TEXT NOT NULL DEFAULT 'STANDARD_BW'");
+ensureColumn('counter_settings', 'epson_passport_paper_size', "TEXT NOT NULL DEFAULT '4x6'");
+ensureColumn('counter_settings', 'epson_passport_quality', "TEXT NOT NULL DEFAULT 'BEST_PHOTO'");
+
 // Additive columns on agent_heartbeats for dual printer reporting (Brother A4 + Epson L8050 PVC)
 ensureColumn('agent_heartbeats', 'pvc_printer_name', "TEXT NOT NULL DEFAULT 'EPSON L8050 Series'");
 ensureColumn('agent_heartbeats', 'pvc_printer_online', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('agent_heartbeats', 'pvc_printer_status_text', "TEXT NOT NULL DEFAULT 'Not Configured'");
 ensureColumn('agent_heartbeats', 'installed_printers_json', "TEXT NOT NULL DEFAULT '[]'");
+ensureColumn('agent_heartbeats', 'installed_printers_detail_json', "TEXT NOT NULL DEFAULT '[]'");
+ensureColumn('agent_heartbeats', 'agent_version', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('agent_heartbeats', 'hostname', "TEXT NOT NULL DEFAULT ''");
+ensureColumn('agent_heartbeats', 'os_info', "TEXT NOT NULL DEFAULT ''");
+
+// Additive column on direct_print_jobs for Simplex/Duplex selection from Document Library
+ensureColumn('direct_print_jobs', 'print_mode', "TEXT NOT NULL DEFAULT 'SIMPLEX'");
+
+// Additive columns on agent_heartbeats for Universal Spooler Monitor & Windows Service telemetry
+ensureColumn('agent_heartbeats', 'spooler_monitor_active', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('agent_heartbeats', 'running_as_service', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('agent_heartbeats', 'event_log_monitor_active', 'INTEGER NOT NULL DEFAULT 0');
+
+export interface InstalledPrinterDetail {
+  name: string;
+  online: boolean;
+  status_text: string;
+  driver_name: string;
+  port_name: string;
+  is_default: boolean;
+}
 
 export interface CounterSettingsRow {
   id: number;
@@ -76,6 +109,12 @@ export interface CounterSettingsRow {
   pvc_manual_duplex_confirm: number;
   pvc_tray_verified: number;
   pvc_preferred_default: number;
+  public_counter_url: string;
+  brother_paper_size: string;
+  brother_orientation: 'PORTRAIT' | 'LANDSCAPE';
+  brother_print_quality: 'DRAFT_BW' | 'STANDARD_BW' | 'HIGH_BW';
+  epson_passport_paper_size: string;
+  epson_passport_quality: 'STANDARD' | 'HIGH' | 'BEST_PHOTO';
   updated_by: string | null;
   updated_at: string;
 }
@@ -149,8 +188,253 @@ export interface PvcPrintJobRow {
   updated_at: string;
 }
 
+export interface DirectPrintJobRow {
+  id: number;
+  job_code: string;
+  idempotency_key: string;
+  job_type: 'BROTHER_TEST_PDF' | 'PASSPORT_4X6_SHEET' | 'ADMIN_DIRECT_PDF';
+  printer_role: 'A4_BROTHER' | 'EPSON_PHOTO_4X6' | 'CUSTOM';
+  assigned_printer: string;
+  paper_size: string;
+  orientation: 'PORTRAIT' | 'LANDSCAPE';
+  color_mode: 'MONOCHROME' | 'COLOR';
+  print_quality: string;
+  copies: number;
+  scale_percent: number;
+  print_mode?: 'SIMPLEX' | 'DUPLEX';
+  pdf_relpath: string;
+  job_status: 'QUEUED' | 'DISPATCHED' | 'PRINTING' | 'SPOOLER_SUBMITTED' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
+  spooler_job_id: string | null;
+  spooler_message: string | null;
+  attempts: number;
+  created_by_admin: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export type ImportantDocumentCategory =
+  | 'AADHAAR'
+  | 'PAN'
+  | 'JAN_AADHAAR'
+  | 'GOVT_CERTIFICATES'
+  | 'GST_UDYAM_FSSAI'
+  | 'BANKING'
+  | 'APPLICATIONS_FORMS'
+  | 'PERSONAL'
+  | 'OTHER';
+
+export interface ImportantDocumentRow {
+  id: number;
+  doc_code: string;
+  document_name: string;
+  category: ImportantDocumentCategory;
+  description: string;
+  customer_reference_name: string;
+  reference_number_masked: string;
+  reference_number_hash: string;
+  reference_last4: string;
+  current_version_number: number;
+  current_version_id: number | null;
+  total_prints: number;
+  last_printed_at: string | null;
+  uploaded_date: string;
+  created_by_admin: string;
+  updated_by_admin: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ImportantDocumentVersionRow {
+  id: number;
+  document_id: number;
+  version_number: number;
+  original_filename: string;
+  detected_mime: 'application/pdf' | 'image/jpeg' | 'image/png';
+  file_size_bytes: number;
+  page_count: number;
+  sha256_checksum: string;
+  storage_relpath: string;
+  change_note: string;
+  uploaded_by_admin: string;
+  created_at: string;
+}
+
+export interface ImportantDocumentSettingsRow {
+  id: number;
+  retention_policy_days: number;
+  auto_backup_reminder_days: number;
+  max_file_size_mb: number;
+  allowed_delete_role: string;
+  last_backup_at: string | null;
+  last_backup_filename: string | null;
+  last_backup_by: string | null;
+  updated_by_admin: string;
+  updated_at: string;
+}
+
+export interface ImportantDocumentPrintLinkRow {
+  id: number;
+  document_id: number;
+  version_id: number;
+  job_source: 'DIRECT_JOB' | 'PVC_JOB';
+  job_ref_id: number;
+  job_code: string;
+  printer_name: string;
+  paper_size: string;
+  pages_selected: string;
+  pages_per_copy: number;
+  copies: number;
+  actual_sheets_used: number;
+  service_type: string;
+  accounting_dedupe_key: string;
+  created_by_admin: string;
+  created_at: string;
+}
+
+export type AccountingServiceType =
+  | 'CUSTOMER_DOC_PRINT'
+  | 'PHOTOCOPY_SINGLE'
+  | 'PHOTOCOPY_DOUBLE'
+  | 'PASSPORT_PHOTO'
+  | 'PVC_CARD'
+  | 'OTHER_PHOTO';
+
+export type AccountingPrinterRole = 'BROTHER_A4' | 'EPSON_L8050' | 'OTHER';
+
+export type AccountingVerificationLevel =
+  | 'SUBMITTED'
+  | 'SPOOLED'
+  | 'PRINTER_REPORTED'
+  | 'CONFIRMED_MANUAL';
+
+export interface AccountingRatesRow {
+  id: number;
+  a4_bw_paise: number;
+  a4_color_paise: number;
+  photocopy_single_paise: number;
+  photocopy_double_paise: number;
+  passport_sheet_paise: number;
+  pvc_card_paise: number;
+  other_photo_paise: number;
+  updated_by_admin: string;
+  updated_at: string;
+}
+
+export interface AccountingEntryRow {
+  id: number;
+  entry_code: string;
+  dedupe_key: string;
+  source_type: 'ORDER_A4' | 'PVC_STUDIO' | 'PASSPORT_STUDIO' | 'MANUAL_PHOTOCOPY' | 'MANUAL_ENTRY';
+  source_ref_id: string | null;
+  service_type: AccountingServiceType;
+  printer_role: AccountingPrinterRole;
+  printer_name: string;
+  color_mode: 'BW' | 'COLOR';
+  duplex_mode: 'SIMPLEX' | 'DUPLEX';
+  paper_size: string;
+  copies: number;
+  pages_per_copy: number;
+  total_printed_pages: number;
+  actual_sheets_used: number;
+  passport_photos_count: number;
+  pvc_cards_count: number;
+  photo_4x6_sheets_count: number;
+  rate_paise: number;
+  amount_paise: number;
+  payment_mode: 'CASH' | 'UPI_QR' | 'UNPAID' | 'INTERNAL_TEST';
+  print_status:
+    | 'QUEUED'
+    | 'DISPATCHED'
+    | 'PRINTING'
+    | 'SPOOLER_SUBMITTED'
+    | 'SPOOLER_DELIVERED'
+    | 'COMPLETED'
+    | 'FAILED'
+    | 'CANCELLED';
+  verification_level: AccountingVerificationLevel;
+  hardware_reconciled: number;
+  notes: string | null;
+  created_by_admin: string;
+  entry_date: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PrinterCounterSnapshotRow {
+  id: number;
+  snapshot_date: string;
+  printer_role: 'BROTHER_A4' | 'EPSON_L8050';
+  printer_name: string;
+  source_method: 'SNMP_MIB2' | 'PRINTER_WEB_STATUS' | 'WINDOWS_SPOOLER' | 'MANUAL_READING';
+  hardware_verified: number;
+  total_page_counter: number | null;
+  copy_page_counter: number | null;
+  print_page_counter: number | null;
+  spooler_jobs_submitted: number;
+  spooler_pages_spooled: number;
+  device_ip: string | null;
+  diagnostic_note: string | null;
+  agent_id: string | null;
+  recorded_at: string;
+}
+
+export type UniversalPrintCategory =
+  | 'A4_DOCUMENT'
+  | 'PAN_AADHAAR_DOCUMENT'
+  | 'PVC_CARD'
+  | 'PASSPORT_PHOTO'
+  | 'PHOTO_4X6_SHEET'
+  | 'OTHER_PHOTO'
+  | 'UNKNOWN_PRINT';
+
+export interface UniversalSpoolerJobRow {
+  id: number;
+  monitor_code: string;
+  dedupe_key: string;
+  agent_id: string;
+  host_name: string;
+  windows_job_id: number;
+  printer_name: string;
+  printer_role: AccountingPrinterRole;
+  origin_channel: 'EXTERNAL_APP' | 'AVIRAJ_AGENT';
+  linked_aviraj_job_code: string | null;
+  source_app: string;
+  document_title_sanitized: string;
+  windows_user: string;
+  submitted_at: string;
+  entry_date: string;
+  pages_per_copy: number;
+  copies: number;
+  total_pages: number;
+  actual_sheets_used: number;
+  paper_size: string;
+  color_mode: 'BW' | 'COLOR' | 'UNKNOWN';
+  duplex_mode: 'SIMPLEX' | 'DUPLEX';
+  job_status: 'SPOOLER_SUBMITTED' | 'SPOOLER_DELIVERED' | 'FAILED' | 'CANCELLED';
+  verification_level: AccountingVerificationLevel;
+  classification_category: UniversalPrintCategory;
+  classification_reason: string;
+  accounting_service_type: AccountingServiceType;
+  estimated_amount_paise: number;
+  recorded_amount_paise: number;
+  payment_mode: 'CASH' | 'UPI_QR' | 'UNPAID' | 'INTERNAL_TEST';
+  capture_source: 'SPOOLER_POLL' | 'WINDOWS_EVENT_LOG' | 'BOTH';
+  status_message: string;
+  notes: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export function getSettings(): CounterSettingsRow {
   return db.prepare('SELECT * FROM counter_settings WHERE id = 1').get() as CounterSettingsRow;
+}
+
+export function getAccountingRates(): AccountingRatesRow {
+  return db.prepare('SELECT * FROM accounting_rates WHERE id = 1').get() as AccountingRatesRow;
+}
+
+export function getImportantDocumentSettings(): ImportantDocumentSettingsRow {
+  return db.prepare('SELECT * FROM important_document_settings WHERE id = 1').get() as ImportantDocumentSettingsRow;
 }
 
 export function logAudit(

@@ -436,10 +436,10 @@ export const CustomerCounterPage: React.FC<CustomerCounterPageProps> = ({
                           }
                           className="text-xs border border-slate-200 rounded-md px-2 py-1.5 bg-white text-slate-700"
                         >
-                          <option value="GENERAL">General</option>
-                          <option value="PAN">PAN Card</option>
-                          <option value="CERTIFICATE">Certificate</option>
-                          <option value="MARKSHEET">Marksheet</option>
+                          <option value="GENERAL">General Document (A4)</option>
+                          <option value="CERTIFICATE">Govt Application / Certificate</option>
+                          <option value="PAN">PAN Card (A4 Copy)</option>
+                          <option value="MARKSHEET">Marksheet / Result</option>
                         </select>
                         <button
                           type="button"

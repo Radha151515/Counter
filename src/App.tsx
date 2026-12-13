@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { AppView, Header } from './components/Header';
 import { CustomerCounterPage } from './pages/CustomerCounterPage';
 import { CounterQrPosterPage } from './pages/CounterQrPosterPage';
@@ -10,6 +10,14 @@ export default function App() {
   // Tokens kept strictly in React memory (never persisted in localStorage/sessionStorage)
   const [adminToken, setAdminToken] = useState<string>('');
   const [customerSession, setCustomerSession] = useState<ActiveCustomerOrderSession | null>(null);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('source') === 'counter-qr' || window.location.pathname === '/upload') {
+      setActiveView('COUNTER');
+      setCustomerSession(null);
+    }
+  }, []);
 
   return (
     <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900">

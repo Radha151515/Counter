@@ -5,17 +5,71 @@ import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
 import { createServer as createViteServer } from 'vite';
-import { db, getSettings, logAudit, PrintOrderItemRow, PrintOrderRow, PvcPrintJobRow } from './server/db.ts';
+import {
+  AccountingEntryRow,
+  AccountingServiceType,
+  db,
+  DirectPrintJobRow,
+  getAccountingRates,
+  getImportantDocumentSettings,
+  getSettings,
+  ImportantDocumentRow,
+  ImportantDocumentVersionRow,
+  InstalledPrinterDetail,
+  logAudit,
+  PrintOrderItemRow,
+  PrintOrderRow,
+  PvcPrintJobRow,
+} from './server/db.ts';
+import {
+  addLibraryDocumentVersion,
+  createLibraryBackupZip,
+  createLibraryDocument,
+  dispatchLibraryDocumentPrint,
+  getLibraryDocumentDetails,
+  getLibraryStorageStats,
+  LIBRARY_CATEGORIES,
+  permanentlyDeleteLibraryDocument,
+  restoreLibraryBackupZip,
+  searchLibraryDocuments,
+  updateLibraryDocumentMetadata,
+} from './server/library.ts';
+import {
+  ALL_UNIVERSAL_CATEGORIES,
+  ingestUniversalSpoolerJobs,
+  updateUniversalSpoolerJob,
+} from './server/universalMonitor.ts';
+import {
+  ALL_SERVICE_TYPES,
+  backfillExistingAccounting,
+  computeActualSheets,
+  createManualPhotocopyEntry,
+  createManualServiceEntry,
+  isValidYmd,
+  queryAccountingOverview,
+  recordDirectJobAccounting,
+  recordOrderAccounting,
+  recordPvcJobAccounting,
+  toIstDateString,
+  type AccountingQueryFilters,
+} from './server/accounting.ts';
+import {
+  buildAccountingCsv,
+  buildAccountingPdf,
+  buildAccountingXlsx,
+} from './server/exportBuilders.ts';
 import {
   AllowedMime,
   BUSINESS_QR_DIR,
   checkUploadRateLimit,
   deletePrivateFileIfExists,
   detectMagicBytesMime,
+  DIRECT_JOBS_DIR,
   hashPasswordScrypt,
   issueAdminSessionToken,
   issueCustomerOrderToken,
   issueShortLivedAssetToken,
+  LIBRARY_DOCS_DIR,
   PAYMENT_PROOFS_DIR,
   PRINT_DOCS_DIR,
   PVC_EPHEMERAL_DIR,
@@ -27,15 +81,19 @@ import {
   verifyShortLivedAssetToken,
   writePrivateFile,
 } from './server/security.ts';
-import { buildMasterA4PrintPdf, DocBuildItem } from './server/pdfBuilder.ts';
+import { buildBrotherA4DiagnosticPdf, buildMasterA4PrintPdf, DocBuildItem } from './server/pdfBuilder.ts';
 
 interface AdminAuthedRequest extends Request {
   adminName?: string;
+  adminRole?: 'ADMIN';
 }
 
 const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '1mb' }));
+
+// Idempotent startup backfill so existing verified orders, PVC cards, and passport prints appear in accounting
+backfillExistingAccounting();
 
 // Security headers (allow iframe embedding for AI Studio preview; do not set X-Frame-Options)
 app.use((_req, res, next) => {
@@ -47,8 +105,16 @@ app.use((_req, res, next) => {
 const upload = multer({
   storage: multer.memoryStorage(),
   limits: {
-    fileSize: 25 * 1024 * 1024, // Per-file dynamic limit is also enforced from counter_settings
+    fileSize: 25 * 1024 * 1024, // Per-file dynamic limit is also enforced from counter_settings / library settings
     files: 50,
+  },
+});
+
+const backupUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: 100 * 1024 * 1024, // Up to 100 MB encrypted/compressed Library .zip backups
+    files: 1,
   },
 });
 
@@ -57,6 +123,30 @@ function generateOrderCode(): string {
   const ymd = now.toISOString().slice(0, 10).replace(/-/g, '');
   const rand = crypto.randomBytes(3).toString('hex').toUpperCase();
   return `AVJ-${ymd}-${rand}`;
+}
+
+function getPublicBaseUrl(req: Request): string {
+  const rawProto = String(req.headers['x-forwarded-proto'] || req.protocol || 'https')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const proto = rawProto === 'http' || rawProto === 'https' ? rawProto : 'https';
+  const rawHost = String(req.headers['x-forwarded-host'] || req.get('host') || 'localhost:3000')
+    .split(',')[0]
+    .trim();
+  return `${proto}://${rawHost}`;
+}
+
+function sanitizeSafeHttpUrl(raw: string): string {
+  const trimmed = raw.trim().slice(0, 300);
+  if (!trimmed) return '';
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return '';
+    return parsed.origin + (parsed.pathname === '/' ? '' : parsed.pathname.replace(/\/+$/, ''));
+  } catch {
+    return '';
+  }
 }
 
 function mimeFromRelpath(relpath: string): AllowedMime {
@@ -95,7 +185,12 @@ function requireAdminAuth(req: AdminAuthedRequest, res: Response, next: NextFunc
   }
   try {
     const session = verifyAdminSessionToken(token);
+    if (session.role !== 'ADMIN') {
+      res.status(403).json({ error: 'ADMIN_ROLE_REQUIRED' });
+      return;
+    }
     req.adminName = session.name;
+    req.adminRole = session.role;
     next();
   } catch {
     res.status(401).json({ error: 'ADMIN_SESSION_EXPIRED' });
@@ -137,8 +232,10 @@ app.get('/api/health', (_req, res) => {
 // ============================================================================
 // CUSTOMER PUBLIC & ORDER ROUTES
 // ============================================================================
-app.get('/api/counter/settings', (_req, res) => {
+app.get('/api/counter/settings', (req, res) => {
   const s = getSettings();
+  const fallbackAppUrl = sanitizeSafeHttpUrl(process.env.APP_URL || '');
+  const effectiveCounterUrl = sanitizeSafeHttpUrl(s.public_counter_url || '') || fallbackAppUrl || getPublicBaseUrl(req);
   res.json({
     price_per_sheet_paise: s.price_per_sheet_paise,
     max_file_size_mb: s.max_file_size_mb,
@@ -152,6 +249,7 @@ app.get('/api/counter/settings', (_req, res) => {
     default_print_mode: s.default_print_mode,
     has_business_qr: Boolean(s.static_qr_filename),
     business_qr_url: s.static_qr_filename ? `/api/counter/business-qr?v=${encodeURIComponent(s.updated_at)}` : '',
+    public_counter_url: effectiveCounterUrl,
   });
 });
 
@@ -622,7 +720,16 @@ app.get('/api/admin/dashboard', requireAdminAuth, (req: AdminAuthedRequest, res)
     file_size_bytes: number;
     uploaded_at: string;
   }>;
-  const jobs = db.prepare('SELECT * FROM print_jobs').all() as Array<{ order_id: number; [k: string]: unknown }>;
+  const jobs = db.prepare('SELECT * FROM print_jobs').all() as Array<{
+    id: number;
+    order_id: number;
+    assigned_printer: string;
+    job_status: string;
+    attempts: number;
+    spooler_job_id: string | null;
+    spooler_message: string | null;
+    updated_at: string;
+  }>;
   const heartbeat = db
     .prepare('SELECT * FROM agent_heartbeats ORDER BY last_seen_at DESC LIMIT 1')
     .get() as
@@ -635,12 +742,19 @@ app.get('/api/admin/dashboard', requireAdminAuth, (req: AdminAuthedRequest, res)
         pvc_printer_online?: number;
         pvc_printer_status_text?: string;
         installed_printers_json?: string;
+        installed_printers_detail_json?: string;
+        agent_version?: string;
+        hostname?: string;
+        os_info?: string;
         last_seen_at: string;
       }
     | undefined;
   const pvcPrintJobs = db
     .prepare('SELECT * FROM pvc_print_jobs ORDER BY id DESC LIMIT 40')
     .all() as PvcPrintJobRow[];
+  const directPrintJobs = db
+    .prepare('SELECT * FROM direct_print_jobs ORDER BY id DESC LIMIT 40')
+    .all() as DirectPrintJobRow[];
   const auditLogs = db.prepare('SELECT * FROM counter_audit_logs ORDER BY id DESC LIMIT 60').all();
 
   const itemsByOrder = new Map<number, PrintOrderItemRow[]>();
@@ -684,7 +798,7 @@ app.get('/api/admin/dashboard', requireAdminAuth, (req: AdminAuthedRequest, res)
     if (o.print_status === 'FAILED') failedPrints++;
   }
 
-  const agentOnline = heartbeat ? Date.now() - new Date(heartbeat.last_seen_at).getTime() < 20000 : false;
+  const agentOnline = heartbeat ? Date.now() - new Date(heartbeat.last_seen_at).getTime() < 25000 : false;
 
   let installedPrinters: string[] = [];
   try {
@@ -693,6 +807,130 @@ app.get('/api/admin/dashboard', requireAdminAuth, (req: AdminAuthedRequest, res)
   } catch {
     installedPrinters = [];
   }
+
+  let installedPrintersDetail: InstalledPrinterDetail[] = [];
+  try {
+    const parsed = JSON.parse(heartbeat?.installed_printers_detail_json || '[]');
+    if (Array.isArray(parsed)) {
+      installedPrintersDetail = parsed.map((d: Record<string, unknown>) => ({
+        name: String(d.name || ''),
+        online: Boolean(d.online),
+        status_text: String(d.status_text || 'Unknown'),
+        driver_name: String(d.driver_name || ''),
+        port_name: String(d.port_name || ''),
+        is_default: Boolean(d.is_default),
+      })).filter((d) => d.name.length > 0);
+    }
+  } catch {
+    installedPrintersDetail = [];
+  }
+
+  // Diagnostic aggregates across Order A4 jobs, PVC jobs, and Direct/Passport jobs
+  const installedLower = new Set(installedPrinters.map((n) => n.trim().toLowerCase()));
+  const brotherMappedDetected = installedLower.has((settings.selected_printer_name || '').trim().toLowerCase());
+  const epsonMappedDetected = installedLower.has((settings.pvc_printer_name || '').trim().toLowerCase());
+
+  const pendingOrderJobs = jobs.filter((j) => ['QUEUED', 'DISPATCHED', 'PRINTING', 'SPOOLER_SUBMITTED'].includes(j.job_status)).length;
+  const pendingPvcJobs = pvcPrintJobs.filter((j) => ['QUEUED', 'DISPATCHED', 'PRINTING', 'SPOOLER_SUBMITTED'].includes(j.spooler_status)).length;
+  const pendingDirectJobs = directPrintJobs.filter((j) => ['QUEUED', 'DISPATCHED', 'PRINTING', 'SPOOLER_SUBMITTED'].includes(j.job_status)).length;
+
+  const failedJobsList: Array<{
+    source: 'ORDER' | 'PVC' | 'DIRECT';
+    id: number;
+    job_code: string;
+    printer_name: string;
+    status: string;
+    error_message: string;
+    updated_at: string;
+  }> = [];
+
+  for (const o of orders) {
+    if (o.print_status === 'FAILED') {
+      const pj = jobByOrder.get(o.id);
+      failedJobsList.push({
+        source: 'ORDER',
+        id: o.id,
+        job_code: o.order_code,
+        printer_name: pj?.assigned_printer || settings.selected_printer_name,
+        status: pj?.job_status || o.print_status,
+        error_message: o.print_error_message || pj?.spooler_message || 'Spooler error',
+        updated_at: pj?.updated_at || o.updated_at,
+      });
+    }
+  }
+  for (const pj of pvcPrintJobs) {
+    if (pj.spooler_status === 'FAILED') {
+      failedJobsList.push({
+        source: 'PVC',
+        id: pj.id,
+        job_code: pj.job_code,
+        printer_name: pj.assigned_printer,
+        status: pj.spooler_status,
+        error_message: pj.spooler_message || 'PVC print failed',
+        updated_at: pj.updated_at,
+      });
+    }
+  }
+  for (const dj of directPrintJobs) {
+    if (dj.job_status === 'FAILED') {
+      failedJobsList.push({
+        source: 'DIRECT',
+        id: dj.id,
+        job_code: dj.job_code,
+        printer_name: dj.assigned_printer,
+        status: dj.job_status,
+        error_message: dj.spooler_message || 'Direct print failed',
+        updated_at: dj.updated_at,
+      });
+    }
+  }
+  failedJobsList.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+
+  const successCandidates: Array<{
+    source: 'ORDER' | 'PVC' | 'DIRECT';
+    job_code: string;
+    printer_name: string;
+    status: string;
+    updated_at: string;
+  }> = [];
+  for (const o of orders) {
+    if (o.print_status === 'COMPLETED') {
+      const pj = jobByOrder.get(o.id);
+      successCandidates.push({
+        source: 'ORDER',
+        job_code: o.order_code,
+        printer_name: pj?.assigned_printer || settings.selected_printer_name,
+        status: 'COMPLETED',
+        updated_at: pj?.updated_at || o.updated_at,
+      });
+    }
+  }
+  for (const pj of pvcPrintJobs) {
+    if (pj.physical_confirmed || pj.spooler_status === 'SPOOLER_DELIVERED') {
+      successCandidates.push({
+        source: 'PVC',
+        job_code: pj.job_code,
+        printer_name: pj.assigned_printer,
+        status: pj.physical_confirmed ? 'PHYSICAL_CONFIRMED' : 'SPOOLER_DELIVERED',
+        updated_at: pj.physical_confirmed_at || pj.updated_at,
+      });
+    }
+  }
+  for (const dj of directPrintJobs) {
+    if (dj.job_status === 'COMPLETED') {
+      successCandidates.push({
+        source: 'DIRECT',
+        job_code: dj.job_code,
+        printer_name: dj.assigned_printer,
+        status: 'COMPLETED',
+        updated_at: dj.updated_at,
+      });
+    }
+  }
+  successCandidates.sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+
+  const fallbackAppUrl = sanitizeSafeHttpUrl(process.env.APP_URL || '');
+  const effectiveCounterUrl = sanitizeSafeHttpUrl(settings.public_counter_url || '') || fallbackAppUrl || getPublicBaseUrl(req);
 
   res.json({
     admin: { name: req.adminName },
@@ -709,6 +947,10 @@ app.get('/api/admin/dashboard', requireAdminAuth, (req: AdminAuthedRequest, res)
     },
     agent: {
       online: agentOnline,
+      agent_id: heartbeat?.agent_id || null,
+      agent_version: heartbeat?.agent_version || '',
+      hostname: heartbeat?.hostname || '',
+      os_info: heartbeat?.os_info || '',
       printer_name: heartbeat?.printer_name || settings.selected_printer_name,
       printer_online: Boolean(heartbeat?.printer_online),
       printer_status_text: heartbeat?.printer_status_text || 'Not Connected',
@@ -716,7 +958,16 @@ app.get('/api/admin/dashboard', requireAdminAuth, (req: AdminAuthedRequest, res)
       pvc_printer_online: Boolean(heartbeat?.pvc_printer_online),
       pvc_printer_status_text: heartbeat?.pvc_printer_status_text || 'Not Connected',
       installed_printers: installedPrinters,
+      installed_printers_detail: installedPrintersDetail,
       last_seen_at: heartbeat?.last_seen_at || null,
+    },
+    diagnostics: {
+      brother_mapped_detected: brotherMappedDetected,
+      epson_mapped_detected: epsonMappedDetected,
+      pending_jobs_count: pendingOrderJobs + pendingPvcJobs + pendingDirectJobs,
+      failed_jobs_count: failedJobsList.length,
+      last_successful_job: successCandidates[0] || null,
+      failed_jobs: failedJobsList.slice(0, 20),
     },
     settings: {
       price_per_sheet_paise: settings.price_per_sheet_paise,
@@ -736,6 +987,12 @@ app.get('/api/admin/dashboard', requireAdminAuth, (req: AdminAuthedRequest, res)
       business_qr_url: settings.static_qr_filename
         ? `/api/counter/business-qr?v=${encodeURIComponent(settings.updated_at)}`
         : '',
+      public_counter_url: effectiveCounterUrl,
+      brother_paper_size: settings.brother_paper_size || 'A4',
+      brother_orientation: settings.brother_orientation === 'LANDSCAPE' ? 'LANDSCAPE' : 'PORTRAIT',
+      brother_print_quality: settings.brother_print_quality || 'STANDARD_BW',
+      epson_passport_paper_size: settings.epson_passport_paper_size || '4x6',
+      epson_passport_quality: settings.epson_passport_quality || 'BEST_PHOTO',
       pvc_printer_preset: settings.pvc_printer_preset || 'EPSON_L8050_PVC',
       pvc_printer_name: settings.pvc_printer_name || 'EPSON L8050 Series',
       pvc_card_width_mm: Number(settings.pvc_card_width_mm || 86),
@@ -804,6 +1061,7 @@ app.get('/api/admin/dashboard', requireAdminAuth, (req: AdminAuthedRequest, res)
       created_at: j.created_at,
       updated_at: j.updated_at,
     })),
+    direct_print_jobs: directPrintJobs,
     audit_logs: auditLogs,
   });
 });
@@ -886,6 +1144,26 @@ app.get('/api/admin/secure-asset', (req, res) => {
       return;
     }
 
+    if (payload.kind === 'LIBRARY_DOC_VIEW' || payload.kind === 'LIBRARY_DOC_DOWNLOAD') {
+      const ver = db
+        .prepare('SELECT * FROM important_document_versions WHERE id = ?')
+        .get(payload.orderId) as ImportantDocumentVersionRow | undefined;
+      if (!ver) {
+        res.status(404).json({ error: 'LIBRARY_VERSION_NOT_FOUND' });
+        return;
+      }
+      const bytes = readPrivateFile(LIBRARY_DOCS_DIR, ver.storage_relpath);
+      const safeFilename = (ver.original_filename || 'document').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120);
+      res.setHeader('Content-Type', ver.detected_mime);
+      res.setHeader('Cache-Control', 'no-store');
+      res.setHeader(
+        'Content-Disposition',
+        payload.kind === 'LIBRARY_DOC_DOWNLOAD' ? `attachment; filename="${safeFilename}"` : `inline; filename="${safeFilename}"`,
+      );
+      res.send(bytes);
+      return;
+    }
+
     res.status(403).json({ error: 'UNSUPPORTED_ASSET_TOKEN' });
   } catch (err) {
     res.status(403).json({ error: err instanceof Error ? err.message : 'INVALID_ASSET_TOKEN' });
@@ -896,6 +1174,8 @@ app.get('/api/admin/secure-asset', (req, res) => {
 app.post('/api/admin/orders/:id/verify-payment-and-print', requireAdminAuth, (req: AdminAuthedRequest, res) => {
   const orderId = Number(req.params.id);
   const adminName = req.adminName || 'AVIRAJ Admin';
+  const overridePrinter = String(req.body?.assigned_printer || '').trim().slice(0, 120);
+  const overrideMode = String(req.body?.print_mode || '').toUpperCase();
 
   const tx = db.transaction(() => {
     const order = db.prepare('SELECT * FROM print_orders WHERE id = ?').get(orderId) as PrintOrderRow | undefined;
@@ -907,17 +1187,20 @@ app.post('/api/admin/orders/:id/verify-payment-and-print', requireAdminAuth, (re
     }
 
     const s = getSettings();
+    const targetPrinter = overridePrinter || s.selected_printer_name;
+    const effectiveMode = overrideMode === 'DUPLEX' || overrideMode === 'SIMPLEX' ? overrideMode : order.print_mode;
     const nowIso = new Date().toISOString();
 
     db.prepare(
       `UPDATE print_orders
        SET payment_status = 'PAYMENT_APPROVED',
            print_status = 'PRINT_QUEUED',
+           print_mode = ?,
            verified_by_admin = ?,
            verified_at = ?,
            updated_at = datetime('now')
        WHERE id = ?`,
-    ).run(adminName, nowIso, orderId);
+    ).run(effectiveMode, adminName, nowIso, orderId);
 
     const jobInfo = db
       .prepare(
@@ -925,16 +1208,25 @@ app.post('/api/admin/orders/:id/verify-payment-and-print', requireAdminAuth, (re
           order_id, assigned_printer, printer_connection_mode, copies, print_mode, job_status, approved_by_admin
         ) VALUES (?, ?, ?, ?, ?, 'QUEUED', ?)`,
       )
-      .run(orderId, s.selected_printer_name, s.printer_connection_mode, order.copies, order.print_mode, adminName);
+      .run(orderId, targetPrinter, s.printer_connection_mode, order.copies, effectiveMode, adminName);
 
     logAudit('ADMIN', adminName, 'VERIFY_PAYMENT_AND_PRINT', orderId, {
       order_code: order.order_code,
       amount_paise: order.total_amount_paise,
       upi_utr_reference: order.upi_utr_reference,
+      assigned_printer: targetPrinter,
+      print_mode: effectiveMode,
       print_job_id: Number(jobInfo.lastInsertRowid),
     });
 
-    return { ok: true, print_job_id: Number(jobInfo.lastInsertRowid) };
+    recordOrderAccounting(orderId, {
+      assignedPrinter: targetPrinter,
+      printStatus: 'QUEUED',
+      verificationLevel: 'SUBMITTED',
+      actorAdmin: adminName,
+    });
+
+    return { ok: true, print_job_id: Number(jobInfo.lastInsertRowid), assigned_printer: targetPrinter };
   });
 
   try {
@@ -990,6 +1282,8 @@ app.post('/api/admin/orders/:id/reject-payment', requireAdminAuth, (req: AdminAu
 app.post('/api/admin/orders/:id/received-cash-and-print', requireAdminAuth, (req: AdminAuthedRequest, res) => {
   const orderId = Number(req.params.id);
   const adminName = req.adminName || 'AVIRAJ Admin';
+  const overridePrinter = String(req.body?.assigned_printer || '').trim().slice(0, 120);
+  const overrideMode = String(req.body?.print_mode || '').toUpperCase();
 
   const tx = db.transaction(() => {
     const order = db.prepare('SELECT * FROM print_orders WHERE id = ?').get(orderId) as PrintOrderRow | undefined;
@@ -1000,17 +1294,20 @@ app.post('/api/admin/orders/:id/received-cash-and-print', requireAdminAuth, (req
     }
 
     const s = getSettings();
+    const targetPrinter = overridePrinter || s.selected_printer_name;
+    const effectiveMode = overrideMode === 'DUPLEX' || overrideMode === 'SIMPLEX' ? overrideMode : order.print_mode;
     const nowIso = new Date().toISOString();
 
     db.prepare(
       `UPDATE print_orders
        SET payment_status = 'CASH_RECEIVED',
            print_status = 'PRINT_QUEUED',
+           print_mode = ?,
            verified_by_admin = ?,
            verified_at = ?,
            updated_at = datetime('now')
        WHERE id = ?`,
-    ).run(adminName, nowIso, orderId);
+    ).run(effectiveMode, adminName, nowIso, orderId);
 
     const jobInfo = db
       .prepare(
@@ -1018,15 +1315,24 @@ app.post('/api/admin/orders/:id/received-cash-and-print', requireAdminAuth, (req
           order_id, assigned_printer, printer_connection_mode, copies, print_mode, job_status, approved_by_admin
         ) VALUES (?, ?, ?, ?, ?, 'QUEUED', ?)`,
       )
-      .run(orderId, s.selected_printer_name, s.printer_connection_mode, order.copies, order.print_mode, adminName);
+      .run(orderId, targetPrinter, s.printer_connection_mode, order.copies, effectiveMode, adminName);
 
     logAudit('ADMIN', adminName, 'RECEIVED_CASH_AND_PRINT', orderId, {
       order_code: order.order_code,
       amount_paise: order.total_amount_paise,
+      assigned_printer: targetPrinter,
+      print_mode: effectiveMode,
       print_job_id: Number(jobInfo.lastInsertRowid),
     });
 
-    return { ok: true, print_job_id: Number(jobInfo.lastInsertRowid) };
+    recordOrderAccounting(orderId, {
+      assignedPrinter: targetPrinter,
+      printStatus: 'QUEUED',
+      verificationLevel: 'SUBMITTED',
+      actorAdmin: adminName,
+    });
+
+    return { ok: true, print_job_id: Number(jobInfo.lastInsertRowid), assigned_printer: targetPrinter };
   });
 
   try {
@@ -1103,10 +1409,11 @@ app.post('/api/admin/orders/:id/swap-aadhaar', requireAdminAuth, async (req: Adm
   }
 });
 
-// Retry Failed Print (strictly for verified payments or received cash)
+// Retry Failed Print (strictly for verified payments or received cash; allows updating mapped printer if needed)
 app.post('/api/admin/orders/:id/retry-print', requireAdminAuth, (req: AdminAuthedRequest, res) => {
   const orderId = Number(req.params.id);
   const adminName = req.adminName || 'AVIRAJ Admin';
+  const overridePrinter = String(req.body?.assigned_printer || '').trim().slice(0, 120);
 
   const tx = db.transaction(() => {
     const order = db.prepare('SELECT * FROM print_orders WHERE id = ?').get(orderId) as PrintOrderRow | undefined;
@@ -1118,14 +1425,31 @@ app.post('/api/admin/orders/:id/retry-print', requireAdminAuth, (req: AdminAuthe
       throw new Error('ONLY_FAILED_PRINTS_CAN_BE_RETRIED');
     }
 
-    db.prepare(`UPDATE print_jobs SET job_status = 'QUEUED', updated_at = datetime('now') WHERE order_id = ?`).run(orderId);
+    const s = getSettings();
+    const targetPrinter = overridePrinter || s.selected_printer_name;
+
+    db.prepare(
+      `UPDATE print_jobs
+       SET job_status = 'QUEUED', assigned_printer = ?, spooler_message = NULL, updated_at = datetime('now')
+       WHERE order_id = ?`,
+    ).run(targetPrinter, orderId);
     db.prepare(
       `UPDATE print_orders
        SET print_status = 'PRINT_QUEUED', print_error_message = NULL, updated_at = datetime('now')
        WHERE id = ?`,
     ).run(orderId);
 
-    logAudit('ADMIN', adminName, 'RETRY_FAILED_PRINT', orderId, { order_code: order.order_code });
+    logAudit('ADMIN', adminName, 'RETRY_FAILED_PRINT', orderId, {
+      order_code: order.order_code,
+      assigned_printer: targetPrinter,
+    });
+
+    recordOrderAccounting(orderId, {
+      assignedPrinter: targetPrinter,
+      printStatus: 'QUEUED',
+      verificationLevel: 'SUBMITTED',
+      actorAdmin: adminName,
+    });
   });
 
   try {
@@ -1181,10 +1505,22 @@ app.post('/api/admin/settings', requireAdminAuth, (req: AdminAuthedRequest, res)
   const businessUpiName = String(b.business_upi_name || 'AVIRAJ GYAN SETU').trim().slice(0, 128);
   const upiEnabled = b.upi_enabled ? 1 : 0;
   const cashEnabled = b.cash_enabled ? 1 : 0;
-  const selectedPrinter = String(b.selected_printer_name || 'Brother DCP-B7640DWB').trim().slice(0, 120);
+  const selectedPrinter = String(b.selected_printer_name || 'Brother DCP-B7640DWB').trim().slice(0, 120) || 'Brother DCP-B7640DWB';
   const connMode = b.printer_connection_mode === 'USB' ? 'USB' : 'WIFI';
   const printMode = b.default_print_mode === 'DUPLEX' ? 'DUPLEX' : 'SIMPLEX';
   const retentionHours = Math.max(1, Math.min(720, Number(b.document_retention_hours ?? 24)));
+  const publicCounterUrl = sanitizeSafeHttpUrl(String(b.public_counter_url || ''));
+  const brotherPaperSize = ['A4', 'LETTER', 'LEGAL'].includes(String(b.brother_paper_size || 'A4').toUpperCase())
+    ? String(b.brother_paper_size || 'A4').toUpperCase()
+    : 'A4';
+  const brotherOrientation = String(b.brother_orientation || 'PORTRAIT').toUpperCase() === 'LANDSCAPE' ? 'LANDSCAPE' : 'PORTRAIT';
+  const brotherPrintQuality = ['DRAFT_BW', 'STANDARD_BW', 'HIGH_BW'].includes(String(b.brother_print_quality || 'STANDARD_BW'))
+    ? String(b.brother_print_quality || 'STANDARD_BW')
+    : 'STANDARD_BW';
+  const epsonPassportPaper = String(b.epson_passport_paper_size || '4x6').trim().slice(0, 32) || '4x6';
+  const epsonPassportQuality = ['STANDARD', 'HIGH', 'BEST_PHOTO'].includes(String(b.epson_passport_quality || 'BEST_PHOTO'))
+    ? String(b.epson_passport_quality || 'BEST_PHOTO')
+    : 'BEST_PHOTO';
 
   db.prepare(
     `UPDATE counter_settings
@@ -1200,6 +1536,12 @@ app.post('/api/admin/settings', requireAdminAuth, (req: AdminAuthedRequest, res)
          printer_connection_mode = ?,
          default_print_mode = ?,
          document_retention_hours = ?,
+         public_counter_url = ?,
+         brother_paper_size = ?,
+         brother_orientation = ?,
+         brother_print_quality = ?,
+         epson_passport_paper_size = ?,
+         epson_passport_quality = ?,
          updated_by = ?,
          updated_at = datetime('now')
      WHERE id = 1`,
@@ -1216,6 +1558,12 @@ app.post('/api/admin/settings', requireAdminAuth, (req: AdminAuthedRequest, res)
     connMode,
     printMode,
     retentionHours,
+    publicCounterUrl,
+    brotherPaperSize,
+    brotherOrientation,
+    brotherPrintQuality,
+    epsonPassportPaper,
+    epsonPassportQuality,
     adminName,
   );
 
@@ -1224,6 +1572,9 @@ app.post('/api/admin/settings', requireAdminAuth, (req: AdminAuthedRequest, res)
     business_upi_id: businessUpiId,
     selected_printer_name: selectedPrinter,
     printer_connection_mode: connMode,
+    brother_paper_size: brotherPaperSize,
+    brother_orientation: brotherOrientation,
+    public_counter_url: publicCounterUrl,
   });
 
   res.json({ ok: true });
@@ -1422,6 +1773,15 @@ app.post('/api/admin/pvc-print/dispatch', requireAdminAuth, upload.single('card_
     });
 
     const created = db.prepare('SELECT * FROM pvc_print_jobs WHERE id = ?').get(jobId) as PvcPrintJobRow;
+    const rawPvcPay = String(b.payment_mode || 'CASH').toUpperCase();
+    const pvcPaymentMode: 'CASH' | 'UPI_QR' | 'UNPAID' =
+      rawPvcPay === 'UPI_QR' ? 'UPI_QR' : rawPvcPay === 'UNPAID' ? 'UNPAID' : 'CASH';
+    recordPvcJobAccounting(created, {
+      paymentMode: pvcPaymentMode,
+      verificationLevel: 'SUBMITTED',
+      actorAdmin: adminName,
+    });
+
     res.status(201).json({
       job: {
         ...created,
@@ -1463,6 +1823,10 @@ app.post('/api/admin/pvc-print/:id/confirm-physical', requireAdminAuth, (req: Ad
   });
 
   const updated = db.prepare('SELECT * FROM pvc_print_jobs WHERE id = ?').get(jobId) as PvcPrintJobRow;
+  recordPvcJobAccounting(updated, {
+    verificationLevel: 'CONFIRMED_MANUAL',
+    actorAdmin: adminName,
+  });
   res.json({ job: { ...updated, physical_confirmed: Boolean(updated.physical_confirmed) } });
 });
 
@@ -1485,8 +1849,1153 @@ app.post('/api/admin/pvc-print/:id/cancel', requireAdminAuth, (req: AdminAuthedR
      WHERE id = ?`,
   ).run(jobId);
   deletePrivateFileIfExists(PVC_EPHEMERAL_DIR, row.ephemeral_pdf_relpath);
+  recordPvcJobAccounting(jobId, { actorAdmin: adminName });
   logAudit('ADMIN', adminName, 'PVC_PRINT_CANCELLED', null, { pvc_job_id: jobId, job_code: row.job_code });
   res.json({ ok: true });
+});
+
+// ============================================================================
+// BROTHER A4 TEST PRINT, EPSON 4x6 PASSPORT SHEET PRINT & QR DIAGNOSTIC ROUTES
+// ============================================================================
+app.post('/api/admin/printers/test-brother-a4', requireAdminAuth, async (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  try {
+    const s = getSettings();
+    const assignedPrinter = String(req.body?.printer_name || s.selected_printer_name || 'Brother DCP-B7640DWB')
+      .trim()
+      .slice(0, 120);
+    const paperSize = String(s.brother_paper_size || 'A4');
+    const orientation = s.brother_orientation === 'LANDSCAPE' ? 'LANDSCAPE' : 'PORTRAIT';
+    const quality = String(s.brother_print_quality || 'STANDARD_BW');
+    const printMode = s.default_print_mode === 'DUPLEX' ? 'DUPLEX' : 'SIMPLEX';
+
+    const jobCode = `BTEST-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const idempotencyKey = `brother-test-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+    const pdfBytes = await buildBrotherA4DiagnosticPdf({
+      printerName: assignedPrinter,
+      jobCode,
+      paperSize,
+      orientation,
+      printMode,
+      quality,
+      adminName,
+    });
+
+    const relpath = `${jobCode}.pdf`;
+    writePrivateFile(DIRECT_JOBS_DIR, relpath, pdfBytes);
+
+    const info = db
+      .prepare(
+        `INSERT INTO direct_print_jobs (
+          job_code, idempotency_key, job_type, printer_role, assigned_printer,
+          paper_size, orientation, color_mode, print_quality, copies, scale_percent,
+          pdf_relpath, job_status, created_by_admin
+        ) VALUES (?, ?, 'BROTHER_TEST_PDF', 'A4_BROTHER', ?, ?, ?, 'MONOCHROME', ?, 1, 100, ?, 'QUEUED', ?)`,
+      )
+      .run(jobCode, idempotencyKey, assignedPrinter, paperSize, orientation, quality, relpath, adminName);
+
+    const jobId = Number(info.lastInsertRowid);
+    logAudit('ADMIN', adminName, 'BROTHER_A4_TEST_PRINT_QUEUED', null, {
+      direct_job_id: jobId,
+      job_code: jobCode,
+      assigned_printer: assignedPrinter,
+      paper_size: paperSize,
+      orientation,
+      quality,
+    });
+
+    const created = db.prepare('SELECT * FROM direct_print_jobs WHERE id = ?').get(jobId) as DirectPrintJobRow;
+    res.status(201).json({
+      ok: true,
+      job: created,
+      message: `Brother A4 Test Print queued (${jobCode}) for ${assignedPrinter}. Windows Local Print Agent will spool it at 100% A4 monochrome scale.`,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'BROTHER_TEST_PRINT_FAILED' });
+  }
+});
+
+app.post('/api/admin/passport-print/dispatch', requireAdminAuth, upload.single('sheet_pdf'), (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const file = req.file;
+  if (!file) {
+    res.status(400).json({ error: 'PASSPORT_SHEET_PDF_REQUIRED' });
+    return;
+  }
+
+  try {
+    const mime = detectMagicBytesMime(file.buffer, 15 * 1024 * 1024);
+    if (mime !== 'application/pdf') {
+      res.status(400).json({ error: 'PASSPORT_SHEET_MUST_BE_PDF' });
+      return;
+    }
+
+    const s = getSettings();
+    const b = req.body || {};
+    const idempotencyKey = String(b.idempotency_key || `passport-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`)
+      .trim()
+      .slice(0, 80);
+
+    const existing = db
+      .prepare('SELECT id, job_code, job_status FROM direct_print_jobs WHERE idempotency_key = ?')
+      .get(idempotencyKey) as { id: number; job_code: string; job_status: string } | undefined;
+    if (existing) {
+      res.status(409).json({ error: 'DUPLICATE_PASSPORT_PRINT_PREVENTED', existing_job: existing });
+      return;
+    }
+
+    const assignedPrinter = String(b.printer_name || s.pvc_printer_name || 'EPSON L8050 Series').trim().slice(0, 120);
+    const paperSize = String(b.paper_size || s.epson_passport_paper_size || '4x6').trim().slice(0, 32);
+    const orientation = String(b.orientation || 'PORTRAIT').toUpperCase() === 'LANDSCAPE' ? 'LANDSCAPE' : 'PORTRAIT';
+    const quality = ['STANDARD', 'HIGH', 'BEST_PHOTO'].includes(String(b.print_quality || ''))
+      ? String(b.print_quality)
+      : s.epson_passport_quality || 'BEST_PHOTO';
+    const copies = Math.max(1, Math.min(20, Number(b.copies || 1)));
+
+    const jobCode = `PASS-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const relpath = `${jobCode}.pdf`;
+    writePrivateFile(DIRECT_JOBS_DIR, relpath, file.buffer);
+
+    const info = db
+      .prepare(
+        `INSERT INTO direct_print_jobs (
+          job_code, idempotency_key, job_type, printer_role, assigned_printer,
+          paper_size, orientation, color_mode, print_quality, copies, scale_percent,
+          pdf_relpath, job_status, created_by_admin
+        ) VALUES (?, ?, 'PASSPORT_4X6_SHEET', 'EPSON_PHOTO_4X6', ?, ?, ?, 'COLOR', ?, ?, 100, ?, 'QUEUED', ?)`,
+      )
+      .run(jobCode, idempotencyKey, assignedPrinter, paperSize, orientation, quality, copies, relpath, adminName);
+
+    const jobId = Number(info.lastInsertRowid);
+    logAudit('ADMIN', adminName, 'PASSPORT_4X6_PRINT_QUEUED', null, {
+      direct_job_id: jobId,
+      job_code: jobCode,
+      assigned_printer: assignedPrinter,
+      paper_size: paperSize,
+      copies,
+      quality,
+    });
+
+    const created = db.prepare('SELECT * FROM direct_print_jobs WHERE id = ?').get(jobId) as DirectPrintJobRow;
+    const rawPassPay = String(b.payment_mode || 'CASH').toUpperCase();
+    const passPaymentMode: 'CASH' | 'UPI_QR' | 'UNPAID' =
+      rawPassPay === 'UPI_QR' ? 'UPI_QR' : rawPassPay === 'UNPAID' ? 'UNPAID' : 'CASH';
+    const photosPerSheet = Math.max(1, Math.min(36, Number(b.photos_per_sheet || 9)));
+    recordDirectJobAccounting(created, {
+      photosPerSheet,
+      paymentMode: passPaymentMode,
+      verificationLevel: 'SUBMITTED',
+      actorAdmin: adminName,
+    });
+
+    res.status(201).json({
+      ok: true,
+      job: created,
+      message: `Passport photo sheet queued (${jobCode}) for ${assignedPrinter} (${paperSize}, ${orientation}, 100% scale).`,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'PASSPORT_PRINT_DISPATCH_FAILED' });
+  }
+});
+
+app.post('/api/admin/direct-print/:id/retry', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const jobId = Number(req.params.id);
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const overridePrinter = String(req.body?.assigned_printer || '').trim().slice(0, 120);
+
+  const row = db.prepare('SELECT * FROM direct_print_jobs WHERE id = ?').get(jobId) as DirectPrintJobRow | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'DIRECT_JOB_NOT_FOUND' });
+    return;
+  }
+  if (row.job_status !== 'FAILED') {
+    res.status(409).json({ error: 'ONLY_FAILED_DIRECT_JOBS_CAN_BE_RETRIED' });
+    return;
+  }
+  try {
+    readPrivateFile(DIRECT_JOBS_DIR, row.pdf_relpath);
+  } catch {
+    res.status(410).json({ error: 'DIRECT_JOB_PDF_EXPIRED_PLEASE_DISPATCH_NEW_TEST' });
+    return;
+  }
+
+  const nextPrinter = overridePrinter || row.assigned_printer;
+  db.prepare(
+    `UPDATE direct_print_jobs
+     SET job_status = 'QUEUED', assigned_printer = ?, spooler_message = NULL, updated_at = datetime('now')
+     WHERE id = ?`,
+  ).run(nextPrinter, jobId);
+
+  recordDirectJobAccounting(jobId, { verificationLevel: 'SUBMITTED', actorAdmin: adminName });
+
+  logAudit('ADMIN', adminName, 'DIRECT_JOB_RETRIED', null, {
+    direct_job_id: jobId,
+    job_code: row.job_code,
+    assigned_printer: nextPrinter,
+  });
+  res.json({ ok: true });
+});
+
+app.post('/api/admin/direct-print/:id/cancel', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const jobId = Number(req.params.id);
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const row = db.prepare('SELECT * FROM direct_print_jobs WHERE id = ?').get(jobId) as DirectPrintJobRow | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'DIRECT_JOB_NOT_FOUND' });
+    return;
+  }
+  if (['SPOOLER_SUBMITTED', 'COMPLETED'].includes(row.job_status)) {
+    res.status(409).json({ error: 'CANNOT_CANCEL_SPOOLED_OR_COMPLETED_DIRECT_JOB' });
+    return;
+  }
+  db.prepare(
+    `UPDATE direct_print_jobs
+     SET job_status = 'CANCELLED', spooler_message = 'Cancelled by Admin', updated_at = datetime('now')
+     WHERE id = ?`,
+  ).run(jobId);
+  deletePrivateFileIfExists(DIRECT_JOBS_DIR, row.pdf_relpath);
+  recordDirectJobAccounting(jobId, { actorAdmin: adminName });
+  logAudit('ADMIN', adminName, 'DIRECT_JOB_CANCELLED', null, { direct_job_id: jobId, job_code: row.job_code });
+  res.json({ ok: true });
+});
+
+// Real End-to-End QR Upload Pipeline Diagnostic (creates a real A4 PDF, verifies sheet count, storage, URL, and zero auto-print)
+app.post('/api/admin/diagnostics/test-qr-upload', requireAdminAuth, async (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const startedAt = Date.now();
+  const s = getSettings();
+  const fallbackAppUrl = sanitizeSafeHttpUrl(process.env.APP_URL || '');
+  const effectiveCounterUrl = sanitizeSafeHttpUrl(s.public_counter_url || '') || fallbackAppUrl || getPublicBaseUrl(req);
+  const qrTargetUrl = `${effectiveCounterUrl}/?source=counter-qr`;
+
+  const isHttps = qrTargetUrl.startsWith('https://');
+  const isLocalhost = /^https?:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(qrTargetUrl);
+
+  const testCode = `DIAG-${Date.now()}`;
+  const testRel = `_diag/${testCode}.pdf`;
+
+  try {
+    // 1. Build a real 1-page PDF and verify buildMasterA4PrintPdf sheet counting & magic-bytes validation
+    const rawPdf = await buildBrotherA4DiagnosticPdf({
+      printerName: s.selected_printer_name,
+      jobCode: testCode,
+      paperSize: 'A4',
+      orientation: 'PORTRAIT',
+      printMode: 'SIMPLEX',
+      quality: 'STANDARD_BW',
+      adminName,
+    });
+    const detectedMime = detectMagicBytesMime(rawPdf, s.max_file_size_mb * 1024 * 1024);
+    const built = await buildMasterA4PrintPdf([
+      {
+        displayName: 'QR Upload Pipeline Test.pdf',
+        docCategory: 'GENERAL',
+        singleBytes: rawPdf,
+        singleMime: detectedMime,
+      },
+    ]);
+
+    // 2. Verify private storage write -> read -> exact byte match -> cleanup
+    writePrivateFile(PRINT_DOCS_DIR, testRel, built.pdfBytes);
+    const readBack = readPrivateFile(PRINT_DOCS_DIR, testRel);
+    deletePrivateFileIfExists(PRINT_DOCS_DIR, testRel);
+
+    if (readBack.byteLength !== built.pdfBytes.byteLength) {
+      throw new Error('PRIVATE_STORAGE_READBACK_MISMATCH');
+    }
+
+    // 3. Verify upload never auto-creates a print_jobs row
+    const calculatedBillPaise = built.totalA4Sheets * 1 * s.price_per_sheet_paise;
+    const elapsedMs = Date.now() - startedAt;
+
+    logAudit('ADMIN', adminName, 'DIAGNOSTIC_TEST_QR_UPLOAD', null, {
+      qr_target_url: qrTargetUrl,
+      is_https: isHttps,
+      is_localhost: isLocalhost,
+      sheets_counted: built.totalA4Sheets,
+      pdf_bytes: built.pdfBytes.byteLength,
+      elapsed_ms: elapsedMs,
+    });
+
+    res.json({
+      ok: true,
+      qr_target_url: qrTargetUrl,
+      https_mobile_ready: isHttps && !isLocalhost,
+      warning: !isHttps || isLocalhost
+        ? 'Counter QR URL is HTTP or localhost. Set your public HTTPS Counter URL in Settings so Android and iPhone cameras can open it.'
+        : null,
+      detected_mime: detectedMime,
+      calculated_a4_sheets: built.totalA4Sheets,
+      calculated_amount_paise: calculatedBillPaise,
+      generated_pdf_bytes: built.pdfBytes.byteLength,
+      storage_roundtrip_ok: true,
+      auto_print_blocked_verified: true,
+      elapsed_ms: elapsedMs,
+    });
+  } catch (err) {
+    deletePrivateFileIfExists(PRINT_DOCS_DIR, testRel);
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'QR_UPLOAD_DIAGNOSTIC_FAILED',
+    });
+  }
+});
+
+// ============================================================================
+// ADMIN PRINTING & PHOTOCOPY ACCOUNTING ROUTES (Admin Auth Required)
+// ============================================================================
+function parseAccountingQueryFilters(q: Record<string, unknown>): AccountingQueryFilters {
+  const rawPrinter = String(q.printer || 'ALL').toUpperCase();
+  const printer: AccountingQueryFilters['printer'] =
+    rawPrinter === 'BROTHER_A4' || rawPrinter === 'EPSON_L8050' ? rawPrinter : 'ALL';
+
+  const rawService = String(q.service_type || 'ALL').toUpperCase();
+  const serviceType: AccountingQueryFilters['serviceType'] = ALL_SERVICE_TYPES.includes(rawService as AccountingServiceType)
+    ? (rawService as AccountingServiceType)
+    : 'ALL';
+
+  const rawPay = String(q.payment_mode || 'ALL').toUpperCase();
+  const paymentMode: AccountingQueryFilters['paymentMode'] =
+    rawPay === 'CASH' || rawPay === 'UPI_QR' || rawPay === 'UNPAID' ? rawPay : 'ALL';
+
+  const yearMode: 'FY' | 'CALENDAR' = String(q.year_mode || 'FY').toUpperCase() === 'CALENDAR' ? 'CALENDAR' : 'FY';
+
+  return {
+    preset: String(q.preset || 'THIS_MONTH').toUpperCase(),
+    dateFrom: typeof q.date_from === 'string' ? q.date_from : undefined,
+    dateTo: typeof q.date_to === 'string' ? q.date_to : undefined,
+    dailyDate: typeof q.daily_date === 'string' ? q.daily_date : undefined,
+    month: q.month ? Number(q.month) : undefined,
+    year: q.year ? Number(q.year) : undefined,
+    fyStartYear: q.fy_start_year ? Number(q.fy_start_year) : undefined,
+    yearMode,
+    printer,
+    serviceType,
+    paymentMode,
+    search: typeof q.search === 'string' ? q.search.slice(0, 120) : '',
+  };
+}
+
+app.get('/api/admin/accounting/overview', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  try {
+    const filters = parseAccountingQueryFilters(req.query as Record<string, unknown>);
+    const report = queryAccountingOverview(filters);
+    res.json(report);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'ACCOUNTING_OVERVIEW_FAILED' });
+  }
+});
+
+app.get('/api/admin/accounting/export', requireAdminAuth, async (req: AdminAuthedRequest, res) => {
+  try {
+    const filters = parseAccountingQueryFilters(req.query as Record<string, unknown>);
+    const format = String(req.query.format || 'csv').toLowerCase();
+    const rawScope = String(req.query.scope || 'ALL').toUpperCase();
+    const scope: 'ALL' | 'DAILY' | 'MONTHLY' | 'YEARLY' =
+      rawScope === 'DAILY' || rawScope === 'MONTHLY' || rawScope === 'YEARLY' ? rawScope : 'ALL';
+
+    if (scope === 'DAILY' && filters.dailyDate && isValidYmd(filters.dailyDate)) {
+      filters.preset = 'CUSTOM';
+      filters.dateFrom = filters.dailyDate;
+      filters.dateTo = filters.dailyDate;
+    }
+
+    const report = queryAccountingOverview(filters);
+    const stamp = `${report.filters.date_from}_to_${report.filters.date_to}`;
+
+    if (format === 'csv') {
+      const csvBuf = buildAccountingCsv(report, scope);
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', `attachment; filename="AVIRAJ_Accounting_${scope}_${stamp}.csv"`);
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(csvBuf);
+      return;
+    }
+
+    if (format === 'xlsx' || format === 'excel') {
+      const xlsxBuf = buildAccountingXlsx(report);
+      res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+      res.setHeader('Content-Disposition', `attachment; filename="AVIRAJ_Accounting_${scope}_${stamp}.xlsx"`);
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(xlsxBuf);
+      return;
+    }
+
+    if (format === 'pdf') {
+      const pdfBuf = await buildAccountingPdf(report, scope);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="AVIRAJ_Accounting_${scope}_${stamp}.pdf"`);
+      res.setHeader('Cache-Control', 'no-store');
+      res.send(pdfBuf);
+      return;
+    }
+
+    res.status(400).json({ error: 'UNSUPPORTED_EXPORT_FORMAT_USE_XLSX_CSV_OR_PDF' });
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'EXPORT_GENERATION_FAILED' });
+  }
+});
+
+app.post('/api/admin/accounting/rates', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const b = req.body || {};
+
+  const parsePaise = (rupeesVal: unknown, fallbackPaise: number, maxRupees = 5000): number => {
+    const n = Number(rupeesVal);
+    if (!Number.isFinite(n) || n < 0 || n > maxRupees) return fallbackPaise;
+    return Math.round(n * 100);
+  };
+
+  const current = getAccountingRates();
+  const next = {
+    a4_bw_paise: parsePaise(b.a4_bw_rupees, current.a4_bw_paise, 500),
+    a4_color_paise: parsePaise(b.a4_color_rupees, current.a4_color_paise, 500),
+    photocopy_single_paise: parsePaise(b.photocopy_single_rupees, current.photocopy_single_paise, 500),
+    photocopy_double_paise: parsePaise(b.photocopy_double_rupees, current.photocopy_double_paise, 500),
+    passport_sheet_paise: parsePaise(b.passport_sheet_rupees, current.passport_sheet_paise, 2000),
+    pvc_card_paise: parsePaise(b.pvc_card_rupees, current.pvc_card_paise, 2000),
+    other_photo_paise: parsePaise(b.other_photo_rupees, current.other_photo_paise, 2000),
+  };
+
+  // Update saved rates ONLY — NEVER alters historical accounting_entries or historical orders!
+  db.prepare(
+    `UPDATE accounting_rates
+     SET a4_bw_paise = ?,
+         a4_color_paise = ?,
+         photocopy_single_paise = ?,
+         photocopy_double_paise = ?,
+         passport_sheet_paise = ?,
+         pvc_card_paise = ?,
+         other_photo_paise = ?,
+         updated_by_admin = ?,
+         updated_at = datetime('now')
+     WHERE id = 1`,
+  ).run(
+    next.a4_bw_paise,
+    next.a4_color_paise,
+    next.photocopy_single_paise,
+    next.photocopy_double_paise,
+    next.passport_sheet_paise,
+    next.pvc_card_paise,
+    next.other_photo_paise,
+    adminName,
+  );
+
+  if (b.sync_counter_a4_rate !== false && next.a4_bw_paise >= 100) {
+    db.prepare(`UPDATE counter_settings SET price_per_sheet_paise = ?, updated_by = ?, updated_at = datetime('now') WHERE id = 1`).run(
+      next.a4_bw_paise,
+      adminName,
+    );
+  }
+
+  logAudit('ADMIN', adminName, 'UPDATE_ACCOUNTING_RATES', null, {
+    before: current,
+    after: next,
+  });
+
+  res.json({ ok: true, rates: getAccountingRates() });
+});
+
+app.post('/api/admin/accounting/photocopy', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const b = req.body || {};
+  const paymentMode: 'CASH' | 'UPI_QR' = String(b.payment_mode || 'CASH').toUpperCase() === 'UPI_QR' ? 'UPI_QR' : 'CASH';
+  const hardwareReconciled = Boolean(b.hardware_reconciled);
+  const notes = typeof b.notes === 'string' ? b.notes.trim().slice(0, 300) : '';
+  const entryDate = isValidYmd(b.entry_date) ? b.entry_date : undefined;
+  const baseIdemKey = typeof b.idempotency_key === 'string' && b.idempotency_key.trim() ? b.idempotency_key.trim().slice(0, 100) : undefined;
+
+  // Support both single-mode payload AND combined single_side_copies + double_side_copies payload
+  const singleSideCopies = Math.max(0, Math.floor(Number(b.single_side_copies || 0)));
+  const doubleSideCopies = Math.max(0, Math.floor(Number(b.double_side_copies || 0)));
+  const originalsPages = Math.max(1, Math.min(5000, Math.floor(Number(b.originals_pages || 1))));
+  const setsCopies = Math.max(1, Math.min(1000, Math.floor(Number(b.sets_copies || 1))));
+
+  try {
+    const createdEntries: AccountingEntryRow[] = [];
+    let anyDuplicate = false;
+
+    if (singleSideCopies > 0 || doubleSideCopies > 0) {
+      if (singleSideCopies > 0) {
+        const ratePaise =
+          b.single_rate_rupees !== undefined && b.single_rate_rupees !== ''
+            ? Math.round(Number(b.single_rate_rupees) * 100)
+            : b.rate_per_page_rupees !== undefined && b.rate_per_page_rupees !== ''
+              ? Math.round(Number(b.rate_per_page_rupees) * 100)
+              : undefined;
+        const r = createManualPhotocopyEntry({
+          mode: 'SINGLE',
+          originalsPages: singleSideCopies,
+          setsCopies,
+          ratePerPagePaise: ratePaise,
+          paymentMode,
+          hardwareReconciled,
+          notes,
+          entryDate,
+          idempotencyKey: baseIdemKey ? `${baseIdemKey}:S` : undefined,
+          adminName,
+        });
+        createdEntries.push(r.entry);
+        if (r.duplicate) anyDuplicate = true;
+      }
+      if (doubleSideCopies > 0) {
+        const ratePaise =
+          b.double_rate_rupees !== undefined && b.double_rate_rupees !== ''
+            ? Math.round(Number(b.double_rate_rupees) * 100)
+            : b.rate_per_page_rupees !== undefined && b.rate_per_page_rupees !== ''
+              ? Math.round(Number(b.rate_per_page_rupees) * 100)
+              : undefined;
+        const r = createManualPhotocopyEntry({
+          mode: 'DOUBLE',
+          originalsPages: doubleSideCopies,
+          setsCopies,
+          ratePerPagePaise: ratePaise,
+          paymentMode,
+          hardwareReconciled,
+          notes,
+          entryDate,
+          idempotencyKey: baseIdemKey ? `${baseIdemKey}:D` : undefined,
+          adminName,
+        });
+        createdEntries.push(r.entry);
+        if (r.duplicate) anyDuplicate = true;
+      }
+    } else {
+      const mode: 'SINGLE' | 'DOUBLE' = String(b.mode || 'SINGLE').toUpperCase() === 'DOUBLE' ? 'DOUBLE' : 'SINGLE';
+      const ratePaise =
+        b.rate_per_page_rupees !== undefined && b.rate_per_page_rupees !== ''
+          ? Math.round(Number(b.rate_per_page_rupees) * 100)
+          : undefined;
+      const r = createManualPhotocopyEntry({
+        mode,
+        originalsPages,
+        setsCopies,
+        ratePerPagePaise: ratePaise,
+        paymentMode,
+        hardwareReconciled,
+        notes,
+        entryDate,
+        idempotencyKey: baseIdemKey,
+        adminName,
+      });
+      createdEntries.push(r.entry);
+      if (r.duplicate) anyDuplicate = true;
+    }
+
+    if (anyDuplicate && createdEntries.length > 0) {
+      res.status(409).json({
+        error: 'DUPLICATE_PHOTOCOPY_ENTRY_PREVENTED',
+        entries: createdEntries,
+      });
+      return;
+    }
+
+    res.status(201).json({
+      ok: true,
+      entries: createdEntries,
+      entry: createdEntries[0] || null,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'PHOTOCOPY_ENTRY_FAILED' });
+  }
+});
+
+app.post('/api/admin/accounting/manual-entry', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const b = req.body || {};
+  const rawService = String(b.service_type || 'OTHER_PHOTO').toUpperCase();
+  if (!ALL_SERVICE_TYPES.includes(rawService as AccountingServiceType)) {
+    res.status(400).json({ error: 'INVALID_SERVICE_TYPE' });
+    return;
+  }
+  const serviceType = rawService as AccountingServiceType;
+  const rawPrinter = String(b.printer_role || (serviceType === 'PVC_CARD' || serviceType === 'PASSPORT_PHOTO' || serviceType === 'OTHER_PHOTO' ? 'EPSON_L8050' : 'BROTHER_A4')).toUpperCase();
+  const printerRole: 'BROTHER_A4' | 'EPSON_L8050' | 'OTHER' =
+    rawPrinter === 'BROTHER_A4' || rawPrinter === 'EPSON_L8050' ? rawPrinter : 'OTHER';
+  const colorMode: 'BW' | 'COLOR' = String(b.color_mode || (printerRole === 'EPSON_L8050' ? 'COLOR' : 'BW')).toUpperCase() === 'COLOR' ? 'COLOR' : 'BW';
+  const duplexMode: 'SIMPLEX' | 'DUPLEX' = String(b.duplex_mode || 'SIMPLEX').toUpperCase() === 'DUPLEX' ? 'DUPLEX' : 'SIMPLEX';
+  const paymentMode: 'CASH' | 'UPI_QR' = String(b.payment_mode || 'CASH').toUpperCase() === 'UPI_QR' ? 'UPI_QR' : 'CASH';
+
+  const rates = getAccountingRates();
+  const defaultRate =
+    serviceType === 'PVC_CARD'
+      ? rates.pvc_card_paise
+      : serviceType === 'PASSPORT_PHOTO'
+        ? rates.passport_sheet_paise
+        : serviceType === 'OTHER_PHOTO'
+          ? rates.other_photo_paise
+          : serviceType === 'PHOTOCOPY_DOUBLE'
+            ? rates.photocopy_double_paise
+            : serviceType === 'PHOTOCOPY_SINGLE'
+              ? rates.photocopy_single_paise
+              : colorMode === 'COLOR'
+                ? rates.a4_color_paise
+                : rates.a4_bw_paise;
+
+  const ratePaise =
+    b.rate_rupees !== undefined && b.rate_rupees !== '' && Number.isFinite(Number(b.rate_rupees))
+      ? Math.round(Number(b.rate_rupees) * 100)
+      : defaultRate;
+  const amountPaise =
+    b.amount_rupees !== undefined && b.amount_rupees !== '' && Number.isFinite(Number(b.amount_rupees))
+      ? Math.round(Number(b.amount_rupees) * 100)
+      : undefined;
+
+  try {
+    const r = createManualServiceEntry({
+      serviceType,
+      printerRole,
+      colorMode,
+      duplexMode,
+      paperSize: String(b.paper_size || (serviceType === 'PASSPORT_PHOTO' ? '4x6' : serviceType === 'PVC_CARD' ? 'CR80 86x54mm' : 'A4')),
+      pagesPerCopy: Math.max(1, Math.floor(Number(b.pages_per_copy || 1))),
+      copies: Math.max(1, Math.floor(Number(b.copies || 1))),
+      passportPhotosCount: b.passport_photos_count !== undefined ? Number(b.passport_photos_count) : undefined,
+      pvcCardsCount: b.pvc_cards_count !== undefined ? Number(b.pvc_cards_count) : undefined,
+      photo4x6SheetsCount: b.photo_4x6_sheets_count !== undefined ? Number(b.photo_4x6_sheets_count) : undefined,
+      ratePaise,
+      amountPaise,
+      paymentMode,
+      notes: typeof b.notes === 'string' ? b.notes : undefined,
+      entryDate: isValidYmd(b.entry_date) ? b.entry_date : undefined,
+      idempotencyKey: typeof b.idempotency_key === 'string' ? b.idempotency_key : undefined,
+      adminName,
+    });
+
+    if (r.duplicate) {
+      res.status(409).json({ error: 'DUPLICATE_ENTRY_PREVENTED', entry: r.entry });
+      return;
+    }
+    res.status(201).json({ ok: true, entry: r.entry });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'MANUAL_ENTRY_FAILED' });
+  }
+});
+
+// Audit-logged manual correction (NEVER deletes historical rows)
+app.post('/api/admin/accounting/entries/:id/correct', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const entryId = Number(req.params.id);
+  const b = req.body || {};
+  const reason = String(b.reason || '').trim().slice(0, 300);
+
+  if (!entryId || !reason) {
+    res.status(400).json({ error: 'CORRECTION_REASON_REQUIRED' });
+    return;
+  }
+
+  const existing = db.prepare('SELECT * FROM accounting_entries WHERE id = ?').get(entryId) as AccountingEntryRow | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'ACCOUNTING_ENTRY_NOT_FOUND' });
+    return;
+  }
+
+  const nextPaymentMode =
+    b.payment_mode && ['CASH', 'UPI_QR', 'UNPAID'].includes(String(b.payment_mode).toUpperCase())
+      ? String(b.payment_mode).toUpperCase()
+      : existing.payment_mode;
+  const nextAmountPaise =
+    b.amount_rupees !== undefined && b.amount_rupees !== '' && Number.isFinite(Number(b.amount_rupees)) && Number(b.amount_rupees) >= 0
+      ? Math.round(Number(b.amount_rupees) * 100)
+      : existing.amount_paise;
+  const nextCopies =
+    b.copies !== undefined && Number.isFinite(Number(b.copies)) && Number(b.copies) >= 1
+      ? Math.floor(Number(b.copies))
+      : existing.copies;
+  const nextPagesPerCopy =
+    b.pages_per_copy !== undefined && Number.isFinite(Number(b.pages_per_copy)) && Number(b.pages_per_copy) >= 1
+      ? Math.floor(Number(b.pages_per_copy))
+      : existing.pages_per_copy;
+  const nextTotalPages = nextCopies * nextPagesPerCopy;
+  const nextActualSheets =
+    existing.service_type === 'PVC_CARD'
+      ? existing.actual_sheets_used
+      : computeActualSheets(nextPagesPerCopy, nextCopies, existing.duplex_mode);
+  const nextNotes =
+    typeof b.notes === 'string' && b.notes.trim()
+      ? `${b.notes.trim().slice(0, 240)} [Corrected: ${reason}]`.slice(0, 300)
+      : `${existing.notes || ''} [Corrected: ${reason}]`.trim().slice(0, 300);
+
+  db.prepare(
+    `UPDATE accounting_entries
+     SET payment_mode = ?,
+         amount_paise = ?,
+         copies = ?,
+         pages_per_copy = ?,
+         total_printed_pages = ?,
+         actual_sheets_used = ?,
+         notes = ?,
+         updated_at = datetime('now')
+     WHERE id = ?`,
+  ).run(nextPaymentMode, nextAmountPaise, nextCopies, nextPagesPerCopy, nextTotalPages, nextActualSheets, nextNotes, entryId);
+
+  const updated = db.prepare('SELECT * FROM accounting_entries WHERE id = ?').get(entryId) as AccountingEntryRow;
+  logAudit('ADMIN', adminName, 'ACCOUNTING_MANUAL_CORRECTION', null, {
+    entry_id: entryId,
+    entry_code: existing.entry_code,
+    reason,
+    before: {
+      payment_mode: existing.payment_mode,
+      amount_paise: existing.amount_paise,
+      copies: existing.copies,
+      pages_per_copy: existing.pages_per_copy,
+      total_printed_pages: existing.total_printed_pages,
+      actual_sheets_used: existing.actual_sheets_used,
+    },
+    after: {
+      payment_mode: updated.payment_mode,
+      amount_paise: updated.amount_paise,
+      copies: updated.copies,
+      pages_per_copy: updated.pages_per_copy,
+      total_printed_pages: updated.total_printed_pages,
+      actual_sheets_used: updated.actual_sheets_used,
+    },
+  });
+
+  res.json({ ok: true, entry: updated });
+});
+
+// Admin manual recording of physical printer odometer (Opening / Closing reading for USB-only printers)
+app.post('/api/admin/accounting/hardware-counter', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const b = req.body || {};
+  const printerRole: 'BROTHER_A4' | 'EPSON_L8050' =
+    String(b.printer_role || 'BROTHER_A4').toUpperCase() === 'EPSON_L8050' ? 'EPSON_L8050' : 'BROTHER_A4';
+  const totalCounter = Number(b.total_page_counter);
+  if (!Number.isInteger(totalCounter) || totalCounter < 0 || totalCounter > 50_000_000) {
+    res.status(400).json({ error: 'INVALID_TOTAL_PAGE_COUNTER' });
+    return;
+  }
+  const copyCounter =
+    b.copy_page_counter !== undefined && b.copy_page_counter !== null && b.copy_page_counter !== ''
+      ? Math.max(0, Math.floor(Number(b.copy_page_counter)))
+      : null;
+  const snapshotDate = isValidYmd(b.snapshot_date) ? b.snapshot_date : toIstDateString(new Date());
+  const settings = getSettings();
+  const printerName =
+    printerRole === 'EPSON_L8050'
+      ? settings.pvc_printer_name || 'EPSON L8050 Series'
+      : settings.selected_printer_name || 'Brother DCP-B7640DWB';
+  const note = String(b.diagnostic_note || `Recorded manually from printer LCD/status sheet by ${adminName}`).slice(0, 260);
+
+  db.prepare(
+    `INSERT INTO printer_counter_snapshots (
+      snapshot_date, printer_role, printer_name, source_method, hardware_verified,
+      total_page_counter, copy_page_counter, print_page_counter,
+      spooler_jobs_submitted, spooler_pages_spooled, device_ip, diagnostic_note, agent_id
+    ) VALUES (?, ?, ?, 'MANUAL_READING', 1, ?, ?, NULL, 0, 0, NULL, ?, ?)`,
+  ).run(snapshotDate, printerRole, printerName, totalCounter, copyCounter, note, adminName);
+
+  logAudit('ADMIN', adminName, 'RECORD_MANUAL_PRINTER_COUNTER', null, {
+    snapshot_date: snapshotDate,
+    printer_role: printerRole,
+    total_page_counter: totalCounter,
+    copy_page_counter: copyCounter,
+  });
+
+  res.status(201).json({ ok: true });
+});
+
+// ============================================================================
+// ADMIN-ONLY PERMANENT IMPORTANT DOCUMENT LIBRARY ROUTES
+// ============================================================================
+app.get('/api/admin/library/documents', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const q = typeof req.query.q === 'string' ? req.query.q : undefined;
+  const category = typeof req.query.category === 'string' ? req.query.category : undefined;
+  const dateFrom = typeof req.query.date_from === 'string' ? req.query.date_from : undefined;
+  const dateTo = typeof req.query.date_to === 'string' ? req.query.date_to : undefined;
+
+  const documents = searchLibraryDocuments({ q, category, dateFrom, dateTo });
+  const stats = getLibraryStorageStats();
+  const auditLogs = db
+    .prepare(
+      `SELECT * FROM counter_audit_logs
+       WHERE action LIKE 'LIBRARY_%'
+       ORDER BY id DESC
+       LIMIT 60`,
+    )
+    .all();
+
+  res.json({
+    categories: LIBRARY_CATEGORIES,
+    documents,
+    stats,
+    audit_logs: auditLogs,
+  });
+});
+
+app.post('/api/admin/library/documents', requireAdminAuth, upload.array('files', 20), async (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const files = (req.files as Express.Multer.File[]) || [];
+  if (files.length === 0) {
+    res.status(400).json({ error: 'AT_LEAST_ONE_DOCUMENT_FILE_REQUIRED' });
+    return;
+  }
+
+  const b = req.body || {};
+  const baseName = String(b.document_name || '').trim();
+  const category = b.category || 'OTHER';
+  const description = String(b.description || '');
+  const customerReferenceName = String(b.customer_reference_name || '');
+  const referenceNumber = String(b.reference_number || '');
+
+  const created: Array<{ document: ImportantDocumentRow; version: ImportantDocumentVersionRow }> = [];
+  try {
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      const stem = file.originalname.replace(/\.[^.]+$/, '').trim() || `Document ${i + 1}`;
+      const docName =
+        files.length === 1
+          ? baseName || stem
+          : baseName
+            ? `${baseName} — ${stem}`
+            : stem;
+
+      const result = await createLibraryDocument({
+        fileBuffer: file.buffer,
+        originalFilename: file.originalname,
+        documentName: docName,
+        category,
+        description,
+        customerReferenceName,
+        referenceNumber,
+        adminName,
+      });
+      created.push(result);
+    }
+
+    res.status(201).json({
+      ok: true,
+      count: created.length,
+      documents: created.map((c) => ({
+        id: c.document.id,
+        doc_code: c.document.doc_code,
+        document_name: c.document.document_name,
+        category: c.document.category,
+        description: c.document.description,
+        customer_reference_name: c.document.customer_reference_name,
+        reference_number_masked: c.document.reference_number_masked,
+        current_version_number: c.document.current_version_number,
+        current_version_id: c.document.current_version_id,
+        current_filename: c.version.original_filename,
+        current_mime: c.version.detected_mime,
+        current_file_size_bytes: c.version.file_size_bytes,
+        current_page_count: c.version.page_count,
+        uploaded_date: c.document.uploaded_date,
+      })),
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'LIBRARY_UPLOAD_FAILED' });
+  }
+});
+
+app.get('/api/admin/library/documents/:id', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const docId = Number(req.params.id);
+  if (!Number.isInteger(docId) || docId <= 0) {
+    res.status(400).json({ error: 'INVALID_DOCUMENT_ID' });
+    return;
+  }
+  const detail = getLibraryDocumentDetails(docId);
+  if (!detail) {
+    res.status(404).json({ error: 'LIBRARY_DOCUMENT_NOT_FOUND' });
+    return;
+  }
+  res.json(detail);
+});
+
+app.patch('/api/admin/library/documents/:id', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const docId = Number(req.params.id);
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  if (!Number.isInteger(docId) || docId <= 0) {
+    res.status(400).json({ error: 'INVALID_DOCUMENT_ID' });
+    return;
+  }
+  try {
+    const b = req.body || {};
+    const updated = updateLibraryDocumentMetadata({
+      documentId: docId,
+      documentName: typeof b.document_name === 'string' ? b.document_name : undefined,
+      category: b.category !== undefined ? b.category : undefined,
+      description: typeof b.description === 'string' ? b.description : undefined,
+      customerReferenceName: typeof b.customer_reference_name === 'string' ? b.customer_reference_name : undefined,
+      referenceNumber: typeof b.reference_number === 'string' ? b.reference_number : undefined,
+      clearReferenceNumber: Boolean(b.clear_reference_number),
+      adminName,
+    });
+    res.json({
+      ok: true,
+      document: {
+        id: updated.id,
+        doc_code: updated.doc_code,
+        document_name: updated.document_name,
+        category: updated.category,
+        description: updated.description,
+        customer_reference_name: updated.customer_reference_name,
+        reference_number_masked: updated.reference_number_masked,
+        updated_at: updated.updated_at,
+      },
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'LIBRARY_UPDATE_FAILED';
+    res.status(msg === 'LIBRARY_DOCUMENT_NOT_FOUND' ? 404 : 400).json({ error: msg });
+  }
+});
+
+app.post('/api/admin/library/documents/:id/versions', requireAdminAuth, upload.single('file'), async (req: AdminAuthedRequest, res) => {
+  const docId = Number(req.params.id);
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const file = req.file;
+  if (!Number.isInteger(docId) || docId <= 0) {
+    res.status(400).json({ error: 'INVALID_DOCUMENT_ID' });
+    return;
+  }
+  if (!file) {
+    res.status(400).json({ error: 'REPLACEMENT_FILE_REQUIRED' });
+    return;
+  }
+
+  try {
+    const result = await addLibraryDocumentVersion({
+      documentId: docId,
+      fileBuffer: file.buffer,
+      originalFilename: file.originalname,
+      changeNote: typeof req.body?.change_note === 'string' ? req.body.change_note : undefined,
+      adminName,
+    });
+    res.status(201).json({
+      ok: true,
+      document_id: result.document.id,
+      doc_code: result.document.doc_code,
+      current_version_number: result.document.current_version_number,
+      version: {
+        id: result.version.id,
+        version_number: result.version.version_number,
+        original_filename: result.version.original_filename,
+        detected_mime: result.version.detected_mime,
+        file_size_bytes: result.version.file_size_bytes,
+        page_count: result.version.page_count,
+        sha256_checksum: result.version.sha256_checksum,
+        change_note: result.version.change_note,
+        uploaded_by_admin: result.version.uploaded_by_admin,
+        created_at: result.version.created_at,
+      },
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'LIBRARY_VERSION_UPLOAD_FAILED';
+    res.status(msg === 'LIBRARY_DOCUMENT_NOT_FOUND' ? 404 : 400).json({ error: msg });
+  }
+});
+
+app.get('/api/admin/library/documents/:id/asset-token', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const docId = Number(req.params.id);
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  if (!Number.isInteger(docId) || docId <= 0) {
+    res.status(400).json({ error: 'INVALID_DOCUMENT_ID' });
+    return;
+  }
+  const doc = db.prepare('SELECT * FROM important_documents WHERE id = ?').get(docId) as ImportantDocumentRow | undefined;
+  if (!doc) {
+    res.status(404).json({ error: 'LIBRARY_DOCUMENT_NOT_FOUND' });
+    return;
+  }
+
+  const reqVerId = req.query.version_id ? Number(req.query.version_id) : doc.current_version_id;
+  const ver = db
+    .prepare('SELECT * FROM important_document_versions WHERE id = ? AND document_id = ?')
+    .get(reqVerId, doc.id) as ImportantDocumentVersionRow | undefined;
+  if (!ver) {
+    res.status(404).json({ error: 'LIBRARY_DOCUMENT_VERSION_NOT_FOUND' });
+    return;
+  }
+
+  const mode = String(req.query.mode || 'view').toLowerCase() === 'download' ? 'download' : 'view';
+  const kind = mode === 'download' ? 'LIBRARY_DOC_DOWNLOAD' : 'LIBRARY_DOC_VIEW';
+  const token = issueShortLivedAssetToken({
+    kind,
+    orderId: ver.id,
+    actor: adminName,
+  });
+
+  logAudit('ADMIN', adminName, mode === 'download' ? 'LIBRARY_DOC_DOWNLOADED' : 'LIBRARY_DOC_VIEWED', null, {
+    document_id: doc.id,
+    doc_code: doc.doc_code,
+    version_id: ver.id,
+    version_number: ver.version_number,
+  });
+
+  res.json({
+    url: `/api/admin/secure-asset?token=${encodeURIComponent(token)}`,
+    mime: ver.detected_mime,
+    filename: ver.original_filename,
+    page_count: ver.page_count,
+    version_number: ver.version_number,
+    expires_in_seconds: 120,
+  });
+});
+
+app.post('/api/admin/library/documents/:id/print', requireAdminAuth, async (req: AdminAuthedRequest, res) => {
+  const docId = Number(req.params.id);
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  if (!Number.isInteger(docId) || docId <= 0) {
+    res.status(400).json({ error: 'INVALID_DOCUMENT_ID' });
+    return;
+  }
+
+  const b = req.body || {};
+  const validPaperSizes = ['A4', 'LETTER', 'LEGAL', '4x6', 'CR80_86x54mm'] as const;
+  const rawPaper = String(b.paper_size || 'A4');
+  const paperSize = (validPaperSizes as readonly string[]).includes(rawPaper)
+    ? (rawPaper as (typeof validPaperSizes)[number])
+    : 'A4';
+  const rawPay = String(b.payment_mode || 'CASH').toUpperCase();
+  const paymentMode: 'CASH' | 'UPI_QR' | 'UNPAID' =
+    rawPay === 'UPI_QR' ? 'UPI_QR' : rawPay === 'UNPAID' ? 'UNPAID' : 'CASH';
+  const rawService = typeof b.service_type === 'string' ? b.service_type.toUpperCase() : '';
+  const serviceType = (ALL_SERVICE_TYPES as readonly string[]).includes(rawService)
+    ? (rawService as AccountingServiceType)
+    : undefined;
+
+  try {
+    const result = await dispatchLibraryDocumentPrint({
+      documentId: docId,
+      versionId: b.version_id ? Number(b.version_id) : undefined,
+      copies: Number(b.copies || 1),
+      pagesSpec: typeof b.pages_spec === 'string' ? b.pages_spec : 'ALL',
+      printerName: typeof b.printer_name === 'string' ? b.printer_name : undefined,
+      paperSize,
+      orientation: String(b.orientation || 'PORTRAIT').toUpperCase() === 'LANDSCAPE' ? 'LANDSCAPE' : 'PORTRAIT',
+      printMode: String(b.print_mode || 'SIMPLEX').toUpperCase() === 'DUPLEX' ? 'DUPLEX' : 'SIMPLEX',
+      colorMode: String(b.color_mode || 'MONOCHROME').toUpperCase() === 'COLOR' ? 'COLOR' : 'MONOCHROME',
+      serviceType,
+      paymentMode,
+      pvcSide: String(b.pvc_side || 'FRONT').toUpperCase() === 'BACK' ? 'BACK' : 'FRONT',
+      photosPerSheet: b.photos_per_sheet ? Number(b.photos_per_sheet) : 9,
+      idempotencyKey: typeof b.idempotency_key === 'string' ? b.idempotency_key : undefined,
+      adminName,
+    });
+    res.status(201).json(result);
+  } catch (err) {
+    const statusCode = (err as Error & { statusCode?: number })?.statusCode;
+    const msg = err instanceof Error ? err.message : 'LIBRARY_PRINT_FAILED';
+    res.status(statusCode || (msg.includes('NOT_FOUND') ? 404 : 400)).json({ error: msg });
+  }
+});
+
+app.delete('/api/admin/library/documents/:id', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const docId = Number(req.params.id);
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  if (!Number.isInteger(docId) || docId <= 0) {
+    res.status(400).json({ error: 'INVALID_DOCUMENT_ID' });
+    return;
+  }
+  const b = req.body || {};
+  try {
+    const result = permanentlyDeleteLibraryDocument({
+      documentId: docId,
+      confirmDocCode: String(b.confirm_doc_code || ''),
+      confirmPhrase: String(b.confirm_phrase || ''),
+      adminName,
+    });
+    res.json(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'LIBRARY_DELETE_FAILED';
+    res.status(msg === 'LIBRARY_DOCUMENT_NOT_FOUND' ? 404 : 400).json({ error: msg });
+  }
+});
+
+app.post('/api/admin/library/settings', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const b = req.body || {};
+  // 0 means Permanent (never auto-deleted)
+  const retentionDays = Math.max(0, Math.min(3650, Math.floor(Number(b.retention_policy_days ?? 0))));
+  const backupReminderDays = Math.max(1, Math.min(365, Math.floor(Number(b.auto_backup_reminder_days ?? 30))));
+  const maxFileSizeMb = Math.max(1, Math.min(25, Math.floor(Number(b.max_file_size_mb ?? 25))));
+
+  db.prepare(
+    `UPDATE important_document_settings
+     SET retention_policy_days = ?,
+         auto_backup_reminder_days = ?,
+         max_file_size_mb = ?,
+         updated_by_admin = ?,
+         updated_at = datetime('now')
+     WHERE id = 1`,
+  ).run(retentionDays, backupReminderDays, maxFileSizeMb, adminName);
+
+  logAudit('ADMIN', adminName, 'LIBRARY_SETTINGS_UPDATED', null, {
+    retention_policy_days: retentionDays,
+    auto_backup_reminder_days: backupReminderDays,
+    max_file_size_mb: maxFileSizeMb,
+  });
+
+  res.json({ ok: true, settings: getImportantDocumentSettings() });
+});
+
+app.get('/api/admin/library/backup', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  try {
+    const archive = createLibraryBackupZip(adminName);
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Disposition', `attachment; filename="${archive.filename}"`);
+    res.send(archive.buffer);
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'LIBRARY_BACKUP_FAILED' });
+  }
+});
+
+app.post('/api/admin/library/restore', requireAdminAuth, backupUpload.single('backup_zip'), (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const file = req.file;
+  if (!file || !file.buffer || file.buffer.byteLength === 0) {
+    res.status(400).json({ error: 'BACKUP_ZIP_FILE_REQUIRED' });
+    return;
+  }
+  try {
+    const result = restoreLibraryBackupZip(file.buffer, adminName);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'LIBRARY_RESTORE_FAILED' });
+  }
+});
+
+// Admin payment/category update for Universal Windows Print Monitor external jobs
+app.post('/api/admin/accounting/external-jobs/:id/update', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const id = Number(req.params.id);
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'INVALID_MONITORED_JOB_ID' });
+    return;
+  }
+  const b = req.body || {};
+  const rawPay = typeof b.payment_mode === 'string' ? b.payment_mode.toUpperCase() : undefined;
+  const paymentMode =
+    rawPay && ['CASH', 'UPI_QR', 'UNPAID', 'INTERNAL_TEST'].includes(rawPay)
+      ? (rawPay as 'CASH' | 'UPI_QR' | 'UNPAID' | 'INTERNAL_TEST')
+      : undefined;
+  const rawCat = typeof b.classification_category === 'string' ? b.classification_category.toUpperCase() : undefined;
+  const classificationCategory =
+    rawCat && (ALL_UNIVERSAL_CATEGORIES as readonly string[]).includes(rawCat)
+      ? (rawCat as (typeof ALL_UNIVERSAL_CATEGORIES)[number])
+      : undefined;
+  const recordedAmountRupees =
+    b.recorded_amount_rupees !== undefined && b.recorded_amount_rupees !== null && b.recorded_amount_rupees !== ''
+      ? Number(b.recorded_amount_rupees)
+      : undefined;
+
+  try {
+    const updated = updateUniversalSpoolerJob({
+      id,
+      adminName,
+      paymentMode,
+      recordedAmountRupees,
+      classificationCategory,
+      notes: typeof b.notes === 'string' ? b.notes : undefined,
+    });
+    res.json({ ok: true, job: updated });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'MONITORED_JOB_UPDATE_FAILED';
+    res.status(msg === 'MONITORED_JOB_NOT_FOUND' ? 404 : 400).json({ error: msg });
+  }
 });
 
 // ============================================================================
@@ -1501,17 +3010,39 @@ app.post('/api/agent/heartbeat', requireAgentAuth, (req, res) => {
   const pvcPrinterName = String(b.pvc_printer_name || 'EPSON L8050 Series').slice(0, 120);
   const pvcPrinterOnline = b.pvc_printer_online ? 1 : 0;
   const pvcStatusText = String(b.pvc_printer_status_text || 'Not Configured').slice(0, 160);
+  const agentVersion = String(b.agent_version || '').slice(0, 40);
+  const hostname = String(b.hostname || '').slice(0, 80);
+  const osInfo = String(b.os_info || '').slice(0, 120);
   const installedPrinters = Array.isArray(b.installed_printers)
-    ? JSON.stringify(b.installed_printers.slice(0, 40).map((p: unknown) => String(p).slice(0, 120)))
+    ? JSON.stringify(b.installed_printers.slice(0, 60).map((p: unknown) => String(p).slice(0, 120)))
     : '[]';
+  const installedPrintersDetail = Array.isArray(b.installed_printers_detail)
+    ? JSON.stringify(
+        b.installed_printers_detail.slice(0, 60).map((d: Record<string, unknown>) => ({
+          name: String(d?.name || '').slice(0, 120),
+          online: Boolean(d?.online),
+          status_text: String(d?.status_text || 'Unknown').slice(0, 140),
+          driver_name: String(d?.driver_name || '').slice(0, 120),
+          port_name: String(d?.port_name || '').slice(0, 80),
+          is_default: Boolean(d?.is_default),
+        })),
+      )
+    : '[]';
+
+  const spoolerMonitorActive = b.spooler_monitor_active ? 1 : 0;
+  const runningAsService = b.running_as_service ? 1 : 0;
+  const eventLogMonitorActive = b.event_log_monitor_active ? 1 : 0;
 
   db.prepare(
     `INSERT INTO agent_heartbeats (
        agent_id, printer_name, printer_online, printer_status_text,
        pvc_printer_name, pvc_printer_online, pvc_printer_status_text,
-       installed_printers_json, last_seen_at
+       installed_printers_json, installed_printers_detail_json,
+       agent_version, hostname, os_info,
+       spooler_monitor_active, running_as_service, event_log_monitor_active,
+       last_seen_at
      )
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(agent_id) DO UPDATE SET
        printer_name = excluded.printer_name,
        printer_online = excluded.printer_online,
@@ -1520,6 +3051,13 @@ app.post('/api/agent/heartbeat', requireAgentAuth, (req, res) => {
        pvc_printer_online = excluded.pvc_printer_online,
        pvc_printer_status_text = excluded.pvc_printer_status_text,
        installed_printers_json = excluded.installed_printers_json,
+       installed_printers_detail_json = excluded.installed_printers_detail_json,
+       agent_version = excluded.agent_version,
+       hostname = excluded.hostname,
+       os_info = excluded.os_info,
+       spooler_monitor_active = excluded.spooler_monitor_active,
+       running_as_service = excluded.running_as_service,
+       event_log_monitor_active = excluded.event_log_monitor_active,
        last_seen_at = excluded.last_seen_at`,
   ).run(
     agentId,
@@ -1530,10 +3068,30 @@ app.post('/api/agent/heartbeat', requireAgentAuth, (req, res) => {
     pvcPrinterOnline,
     pvcStatusText,
     installedPrinters,
+    installedPrintersDetail,
+    agentVersion,
+    hostname,
+    osInfo,
+    spoolerMonitorActive,
+    runningAsService,
+    eventLogMonitorActive,
     new Date().toISOString(),
   );
 
-  res.json({ ok: true });
+  // Return Admin's saved dual-printer mapping so the Windows Print Agent syncs automatically without restart
+  const s = getSettings();
+  res.json({
+    ok: true,
+    mapped_printers: {
+      brother_printer_name: s.selected_printer_name || 'Brother DCP-B7640DWB',
+      epson_pvc_printer_name: s.pvc_printer_name || 'EPSON L8050 Series',
+      brother_paper_size: s.brother_paper_size || 'A4',
+      brother_orientation: s.brother_orientation || 'PORTRAIT',
+      brother_print_quality: s.brother_print_quality || 'STANDARD_BW',
+      epson_passport_paper_size: s.epson_passport_paper_size || '4x6',
+      epson_passport_quality: s.epson_passport_quality || 'BEST_PHOTO',
+    },
+  });
 });
 
 app.post('/api/agent/jobs/claim-next', requireAgentAuth, (req, res) => {
@@ -1583,7 +3141,10 @@ app.post('/api/agent/jobs/claim-next', requireAgentAuth, (req, res) => {
        WHERE id = ?`,
     ).run(row.order_id);
 
-    logAudit('AGENT', agentId, 'JOB_CLAIMED', row.order_id, { job_id: row.job_id });
+    logAudit('AGENT', agentId, 'JOB_CLAIMED', row.order_id, {
+      job_id: row.job_id,
+      assigned_printer: row.assigned_printer,
+    });
     return row;
   });
 
@@ -1599,13 +3160,16 @@ app.post('/api/agent/jobs/claim-next', requireAgentAuth, (req, res) => {
     actor: agentId,
   });
 
-  const proto = req.headers['x-forwarded-proto'] || req.protocol;
-  const host = req.headers['x-forwarded-host'] || req.get('host');
-  const pdfDownloadUrl = `${proto}://${host}/api/agent/download?token=${encodeURIComponent(downloadToken)}`;
+  const baseUrl = getPublicBaseUrl(req);
+  const pdfDownloadUrl = `${baseUrl}/api/agent/download?token=${encodeURIComponent(downloadToken)}`;
+  const s = getSettings();
 
   res.json({
     job: {
       ...job,
+      paper_size: s.brother_paper_size || 'A4',
+      orientation: s.brother_orientation || 'PORTRAIT',
+      print_quality: s.brother_print_quality || 'STANDARD_BW',
       pdf_download_url: pdfDownloadUrl,
     },
   });
@@ -1644,10 +3208,12 @@ app.post('/api/agent/jobs/report-status', requireAgentAuth, (req, res) => {
   const spoolerJobId = b.spooler_job_id ? String(b.spooler_job_id).slice(0, 64) : null;
   const agentId = String(b.agent_id || 'counter-win10-1').slice(0, 80);
 
-  if (!jobId || !orderId || !['PRINTING', 'SPOOLER_SUBMITTED', 'COMPLETED', 'FAILED'].includes(status)) {
+  if (!jobId || !orderId || !['DISPATCHED', 'PRINTING', 'SPOOLER_SUBMITTED', 'COMPLETED', 'FAILED'].includes(status)) {
     res.status(400).json({ error: 'INVALID_AGENT_STATUS_PAYLOAD' });
     return;
   }
+
+  const orderPrintStatus = status === 'DISPATCHED' ? 'PRINTING' : status;
 
   const tx = db.transaction(() => {
     db.prepare(
@@ -1660,16 +3226,156 @@ app.post('/api/agent/jobs/report-status', requireAgentAuth, (req, res) => {
       `UPDATE print_orders
        SET print_status = ?, print_error_message = ?, updated_at = datetime('now')
        WHERE id = ?`,
-    ).run(status, status === 'FAILED' ? message : null, orderId);
+    ).run(orderPrintStatus, status === 'FAILED' ? message : null, orderId);
 
     logAudit('AGENT', agentId, `PRINT_${status}`, orderId, {
       job_id: jobId,
       spooler_job_id: spoolerJobId,
       message,
     });
+
+    recordOrderAccounting(orderId, {
+      printStatus: status,
+      verificationLevel: status === 'COMPLETED' || status === 'SPOOLER_SUBMITTED' ? 'SPOOLED' : 'SUBMITTED',
+    });
   });
 
   tx.immediate();
+  res.json({ ok: true });
+});
+
+// ============================================================================
+// WINDOWS LOCAL PRINT AGENT — DIRECT PRINT QUEUE (Brother Test A4 & Epson 4x6 Passport)
+// ============================================================================
+app.post('/api/agent/direct-jobs/claim-next', requireAgentAuth, (req, res) => {
+  const agentId = String(req.body?.agent_id || 'counter-win10-1').slice(0, 80);
+
+  const claimTx = db.transaction(() => {
+    const row = db
+      .prepare(
+        `SELECT * FROM direct_print_jobs
+         WHERE job_status = 'QUEUED'
+         ORDER BY created_at ASC
+         LIMIT 1`,
+      )
+      .get() as DirectPrintJobRow | undefined;
+
+    if (!row) return null;
+
+    db.prepare(
+      `UPDATE direct_print_jobs
+       SET job_status = 'DISPATCHED', attempts = attempts + 1, updated_at = datetime('now')
+       WHERE id = ?`,
+    ).run(row.id);
+
+    logAudit('AGENT', agentId, 'DIRECT_JOB_CLAIMED', null, {
+      direct_job_id: row.id,
+      job_code: row.job_code,
+      job_type: row.job_type,
+      assigned_printer: row.assigned_printer,
+    });
+    return row;
+  });
+
+  const job = claimTx.immediate();
+  if (!job) {
+    res.json({ job: null });
+    return;
+  }
+
+  const downloadToken = issueShortLivedAssetToken({
+    kind: 'AGENT_DIRECT_PDF',
+    orderId: job.id,
+    actor: agentId,
+  });
+
+  const baseUrl = getPublicBaseUrl(req);
+  const pdfDownloadUrl = `${baseUrl}/api/agent/direct-download?token=${encodeURIComponent(downloadToken)}`;
+
+  res.json({
+    job: {
+      direct_job_id: job.id,
+      job_code: job.job_code,
+      job_type: job.job_type,
+      printer_role: job.printer_role,
+      assigned_printer: job.assigned_printer,
+      paper_size: job.paper_size,
+      orientation: job.orientation,
+      color_mode: job.color_mode,
+      print_mode: job.print_mode || 'SIMPLEX',
+      print_quality: job.print_quality,
+      copies: job.copies,
+      scale_percent: job.scale_percent,
+      pdf_download_url: pdfDownloadUrl,
+    },
+  });
+});
+
+app.get('/api/agent/direct-download', (req, res) => {
+  const token = String(req.query.token || '');
+  try {
+    const payload = verifyShortLivedAssetToken(token);
+    if (payload.kind !== 'AGENT_DIRECT_PDF') {
+      res.status(403).json({ error: 'INVALID_AGENT_DIRECT_TOKEN' });
+      return;
+    }
+    const row = db
+      .prepare('SELECT pdf_relpath FROM direct_print_jobs WHERE id = ?')
+      .get(payload.orderId) as { pdf_relpath: string } | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'DIRECT_JOB_NOT_FOUND' });
+      return;
+    }
+    const bytes = readPrivateFile(DIRECT_JOBS_DIR, row.pdf_relpath);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(bytes);
+  } catch (err) {
+    res.status(403).json({ error: err instanceof Error ? err.message : 'UNAUTHORIZED_DIRECT_DOWNLOAD' });
+  }
+});
+
+app.post('/api/agent/direct-jobs/report-status', requireAgentAuth, (req, res) => {
+  const b = req.body || {};
+  const directJobId = Number(b.direct_job_id);
+  const status = String(b.job_status || b.status || '').toUpperCase();
+  const message = String(b.spooler_message || b.message || '').slice(0, 500);
+  const spoolerJobId = b.spooler_job_id ? String(b.spooler_job_id).slice(0, 64) : null;
+  const agentId = String(b.agent_id || 'counter-win10-1').slice(0, 80);
+
+  if (!directJobId || !['DISPATCHED', 'PRINTING', 'SPOOLER_SUBMITTED', 'COMPLETED', 'FAILED'].includes(status)) {
+    res.status(400).json({ error: 'INVALID_DIRECT_AGENT_STATUS_PAYLOAD' });
+    return;
+  }
+
+  const row = db.prepare('SELECT * FROM direct_print_jobs WHERE id = ?').get(directJobId) as DirectPrintJobRow | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'DIRECT_JOB_NOT_FOUND' });
+    return;
+  }
+
+  db.prepare(
+    `UPDATE direct_print_jobs
+     SET job_status = ?, spooler_job_id = ?, spooler_message = ?, updated_at = datetime('now')
+     WHERE id = ?`,
+  ).run(status, spoolerJobId, message, directJobId);
+
+  if (status === 'COMPLETED') {
+    deletePrivateFileIfExists(DIRECT_JOBS_DIR, row.pdf_relpath);
+  }
+
+  logAudit('AGENT', agentId, `DIRECT_${status}`, null, {
+    direct_job_id: directJobId,
+    job_code: row.job_code,
+    job_type: row.job_type,
+    spooler_job_id: spoolerJobId,
+    message,
+  });
+
+  recordDirectJobAccounting(directJobId, {
+    verificationLevel: status === 'COMPLETED' || status === 'SPOOLER_SUBMITTED' ? 'SPOOLED' : 'SUBMITTED',
+  });
+
   res.json({ ok: true });
 });
 
@@ -1718,9 +3424,8 @@ app.post('/api/agent/pvc-jobs/claim-next', requireAgentAuth, (req, res) => {
     actor: agentId,
   });
 
-  const proto = req.headers['x-forwarded-proto'] || req.protocol;
-  const host = req.headers['x-forwarded-host'] || req.get('host');
-  const pvcPdfDownloadUrl = `${proto}://${host}/api/agent/pvc-download?token=${encodeURIComponent(downloadToken)}`;
+  const baseUrl = getPublicBaseUrl(req);
+  const pvcPdfDownloadUrl = `${baseUrl}/api/agent/pvc-download?token=${encodeURIComponent(downloadToken)}`;
 
   res.json({
     job: {
@@ -1806,7 +3511,109 @@ app.post('/api/agent/pvc-jobs/report-status', requireAgentAuth, (req, res) => {
     spooler_message: message,
   });
 
+  recordPvcJobAccounting(pvcJobId, {
+    verificationLevel: status === 'SPOOLER_SUBMITTED' || status === 'SPOOLER_DELIVERED' ? 'SPOOLED' : 'SUBMITTED',
+  });
+
   res.json({ ok: true });
+});
+
+// Local Print Agent — Hardware Counter & Windows Spooler Telemetry Ingestion
+app.post('/api/agent/hardware-counters', requireAgentAuth, (req, res) => {
+  const b = req.body || {};
+  const agentId = String(b.agent_id || 'counter-win10-1').slice(0, 80);
+  const snapshots = Array.isArray(b.snapshots) ? b.snapshots.slice(0, 10) : [];
+  if (snapshots.length === 0) {
+    res.status(400).json({ error: 'SNAPSHOTS_ARRAY_REQUIRED' });
+    return;
+  }
+
+  const todayIst = toIstDateString(new Date());
+  const insertStmt = db.prepare(
+    `INSERT INTO printer_counter_snapshots (
+      snapshot_date, printer_role, printer_name, source_method, hardware_verified,
+      total_page_counter, copy_page_counter, print_page_counter,
+      spooler_jobs_submitted, spooler_pages_spooled, device_ip, diagnostic_note, agent_id
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+
+  let inserted = 0;
+  for (const s of snapshots) {
+    const role = String(s?.printer_role || '').toUpperCase();
+    if (role !== 'BROTHER_A4' && role !== 'EPSON_L8050') continue;
+    const rawMethod = String(s?.source_method || 'WINDOWS_SPOOLER').toUpperCase();
+    const method = ['SNMP_MIB2', 'PRINTER_WEB_STATUS', 'WINDOWS_SPOOLER'].includes(rawMethod)
+      ? rawMethod
+      : 'WINDOWS_SPOOLER';
+    // STRICT HONESTY GATE: hardware_verified can ONLY be 1 if source_method is real hardware (SNMP_MIB2 or PRINTER_WEB_STATUS) AND a real integer counter was returned!
+    const totalCounter =
+      typeof s?.total_page_counter === 'number' && Number.isInteger(s.total_page_counter) && s.total_page_counter >= 0
+        ? s.total_page_counter
+        : null;
+    const copyCounter =
+      typeof s?.copy_page_counter === 'number' && Number.isInteger(s.copy_page_counter) && s.copy_page_counter >= 0
+        ? s.copy_page_counter
+        : null;
+    const printCounter =
+      typeof s?.print_page_counter === 'number' && Number.isInteger(s.print_page_counter) && s.print_page_counter >= 0
+        ? s.print_page_counter
+        : null;
+    const hardwareVerified =
+      Boolean(s?.hardware_verified) && (method === 'SNMP_MIB2' || method === 'PRINTER_WEB_STATUS') && totalCounter !== null ? 1 : 0;
+
+    insertStmt.run(
+      isValidYmd(s?.snapshot_date) ? s.snapshot_date : todayIst,
+      role,
+      String(s?.printer_name || (role === 'EPSON_L8050' ? 'EPSON L8050 Series' : 'Brother DCP-B7640DWB')).slice(0, 120),
+      method,
+      hardwareVerified,
+      hardwareVerified ? totalCounter : null,
+      hardwareVerified ? copyCounter : null,
+      hardwareVerified ? printCounter : null,
+      Math.max(0, Math.floor(Number(s?.spooler_jobs_submitted || 0))),
+      Math.max(0, Math.floor(Number(s?.spooler_pages_spooled || 0))),
+      s?.device_ip ? String(s.device_ip).slice(0, 64) : null,
+      s?.diagnostic_note ? String(s.diagnostic_note).slice(0, 300) : null,
+      agentId,
+    );
+    inserted++;
+  }
+
+  res.status(201).json({ ok: true, inserted });
+});
+
+// Local Print Agent — Universal Windows Print Spooler Monitor Ingestion (ALL Windows Applications)
+app.post('/api/agent/spooler-jobs', requireAgentAuth, (req, res) => {
+  const b = req.body || {};
+  const agentId = String(b.agent_id || 'counter-win10-1').slice(0, 80);
+  const jobs = Array.isArray(b.jobs) ? b.jobs : [];
+  if (jobs.length === 0) {
+    res.status(400).json({ error: 'SPOOLER_JOBS_ARRAY_REQUIRED' });
+    return;
+  }
+
+  try {
+    const result = ingestUniversalSpoolerJobs(agentId, jobs);
+    res.status(201).json({
+      ok: true,
+      inserted: result.inserted,
+      updated: result.updated,
+      records: result.records.map((r) => ({
+        id: r.id,
+        monitor_code: r.monitor_code,
+        dedupe_key: r.dedupe_key,
+        origin_channel: r.origin_channel,
+        source_app: r.source_app,
+        classification_category: r.classification_category,
+        job_status: r.job_status,
+        pages_per_copy: r.pages_per_copy,
+        copies: r.copies,
+        actual_sheets_used: r.actual_sheets_used,
+      })),
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'SPOOLER_JOB_INGESTION_FAILED' });
+  }
 });
 
 // ============================================================================

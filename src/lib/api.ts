@@ -39,23 +39,38 @@ export function formatStatusLabel(status: string): string {
     EXPIRED: 'Expired / Cancelled',
     REFUNDED: 'Refunded',
     AWAITING_PAYMENT: 'Awaiting Payment',
+    QUEUED: 'Queued',
     PRINT_QUEUED: 'Print Queued',
+    DISPATCHED: 'Dispatched to Agent',
     PRINTING: 'Printing',
     SPOOLER_SUBMITTED: 'Spooler Submitted',
+    SPOOLER_DELIVERED: 'Spooler Delivered',
     COMPLETED: 'Completed',
     FAILED: 'Print Failed',
+    CANCELLED: 'Cancelled',
   };
   return map[status] || status;
 }
 
 export function getStatusColorClass(status: string): string {
-  if (['PAYMENT_APPROVED', 'CASH_RECEIVED', 'COMPLETED'].includes(status)) {
+  if (['PAYMENT_APPROVED', 'CASH_RECEIVED', 'COMPLETED', 'SPOOLER_DELIVERED'].includes(status)) {
     return 'text-emerald-700 font-semibold';
   }
-  if (['ADMIN_VERIFICATION_PENDING', 'SCREENSHOT_SUBMITTED', 'CASH_PENDING', 'PRINT_QUEUED', 'PRINTING', 'SPOOLER_SUBMITTED'].includes(status)) {
+  if (
+    [
+      'ADMIN_VERIFICATION_PENDING',
+      'SCREENSHOT_SUBMITTED',
+      'CASH_PENDING',
+      'QUEUED',
+      'PRINT_QUEUED',
+      'DISPATCHED',
+      'PRINTING',
+      'SPOOLER_SUBMITTED',
+    ].includes(status)
+  ) {
     return 'text-amber-700 font-semibold';
   }
-  if (['PAYMENT_REJECTED', 'FAILED', 'EXPIRED'].includes(status)) {
+  if (['PAYMENT_REJECTED', 'FAILED', 'EXPIRED', 'CANCELLED'].includes(status)) {
     return 'text-red-700 font-semibold';
   }
   return 'text-slate-600 font-medium';

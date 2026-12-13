@@ -13,8 +13,19 @@ export const PRINT_DOCS_DIR = path.join(STORAGE_ROOT, 'print_docs');
 export const PAYMENT_PROOFS_DIR = path.join(STORAGE_ROOT, 'payment_proofs');
 export const BUSINESS_QR_DIR = path.join(STORAGE_ROOT, 'business_qr');
 export const PVC_EPHEMERAL_DIR = path.join(STORAGE_ROOT, 'pvc_ephemeral');
+export const DIRECT_JOBS_DIR = path.join(STORAGE_ROOT, 'direct_jobs');
+export const LIBRARY_DOCS_DIR = path.join(STORAGE_ROOT, 'important_library');
+export const LIBRARY_BACKUPS_DIR = path.join(STORAGE_ROOT, 'library_backups');
 
-for (const dir of [PRINT_DOCS_DIR, PAYMENT_PROOFS_DIR, BUSINESS_QR_DIR, PVC_EPHEMERAL_DIR]) {
+for (const dir of [
+  PRINT_DOCS_DIR,
+  PAYMENT_PROOFS_DIR,
+  BUSINESS_QR_DIR,
+  PVC_EPHEMERAL_DIR,
+  DIRECT_JOBS_DIR,
+  LIBRARY_DOCS_DIR,
+  LIBRARY_BACKUPS_DIR,
+]) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
@@ -129,18 +140,19 @@ function verifySignedPayload<T>(token: string): T {
   return parsed;
 }
 
-export function issueAdminSessionToken(adminName: string): string {
+export function issueAdminSessionToken(adminName: string, role: 'ADMIN' = 'ADMIN'): string {
   return signPayload({
     typ: 'ADMIN_SESSION',
     name: adminName,
+    role,
     exp: Math.floor(Date.now() / 1000) + 8 * 60 * 60, // 8 hours
   });
 }
 
-export function verifyAdminSessionToken(token: string): { name: string } {
-  const data = verifySignedPayload<{ typ: string; name: string }>(token);
+export function verifyAdminSessionToken(token: string): { name: string; role: 'ADMIN' } {
+  const data = verifySignedPayload<{ typ: string; name: string; role?: string }>(token);
   if (data.typ !== 'ADMIN_SESSION') throw new Error('INVALID_ADMIN_SESSION');
-  return { name: data.name };
+  return { name: data.name, role: data.role === 'ADMIN' || !data.role ? 'ADMIN' : 'ADMIN' };
 }
 
 export function issueCustomerOrderToken(orderCode: string): { token: string; tokenHash: string } {
@@ -161,8 +173,17 @@ export function verifyCustomerOrderToken(token: string, expectedOrderCode: strin
   return sha256Hex(token);
 }
 
+export type AssetTokenKind =
+  | 'SCREENSHOT'
+  | 'PRINT_PDF'
+  | 'AGENT_PDF'
+  | 'AGENT_PVC_PDF'
+  | 'AGENT_DIRECT_PDF'
+  | 'LIBRARY_DOC_VIEW'
+  | 'LIBRARY_DOC_DOWNLOAD';
+
 export function issueShortLivedAssetToken(params: {
-  kind: 'SCREENSHOT' | 'PRINT_PDF' | 'AGENT_PDF' | 'AGENT_PVC_PDF';
+  kind: AssetTokenKind;
   orderId: number;
   actor: string;
 }): string {
@@ -176,13 +197,13 @@ export function issueShortLivedAssetToken(params: {
 }
 
 export function verifyShortLivedAssetToken(token: string): {
-  kind: 'SCREENSHOT' | 'PRINT_PDF' | 'AGENT_PDF' | 'AGENT_PVC_PDF';
+  kind: AssetTokenKind;
   orderId: number;
   actor: string;
 } {
   const data = verifySignedPayload<{
     typ: string;
-    kind: 'SCREENSHOT' | 'PRINT_PDF' | 'AGENT_PDF' | 'AGENT_PVC_PDF';
+    kind: AssetTokenKind;
     orderId: number;
     actor: string;
   }>(token);

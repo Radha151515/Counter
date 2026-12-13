@@ -24,6 +24,9 @@ import { ReceiptModal } from '../components/ReceiptModal';
 import { AadhaarPvcStudio, StudioImportedDocument } from '../components/AadhaarPvcStudio';
 import { GovDocumentServices } from '../components/GovDocumentServices';
 import { PassportPhotoMaker } from '../components/PassportPhotoMaker';
+import { PrinterDiagnosticsPanel } from '../components/PrinterDiagnosticsPanel';
+import AccountingDashboard from '../components/AccountingDashboard';
+import ImportantDocumentLibrary from '../components/ImportantDocumentLibrary';
 import {
   EPSON_L8050_PRESET,
   generateEpsonL8050TestCardBundle,
@@ -35,7 +38,7 @@ interface AdminDashboardPageProps {
   onAdminTokenChange: (token: string) => void;
 }
 
-type AdminTab = 'ORDERS' | 'GOV_SERVICES' | 'PVC_STUDIO' | 'PASSPORT_STUDIO' | 'SETTINGS' | 'AUDIT';
+type AdminTab = 'ORDERS' | 'ACCOUNTING' | 'DOC_LIBRARY' | 'GOV_SERVICES' | 'PVC_STUDIO' | 'PASSPORT_STUDIO' | 'PRINTERS' | 'SETTINGS' | 'AUDIT';
 type OrderFilter = 'ALL' | 'UPI_PENDING' | 'CASH_PENDING' | 'QUEUE' | 'COMPLETED' | 'FAILED';
 
 export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
@@ -65,6 +68,13 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   const [rejectTarget, setRejectTarget] = useState<AdminOrderRecord | null>(null);
   const [rejectReason, setRejectReason] = useState('');
   const [receiptTarget, setReceiptTarget] = useState<AdminOrderRecord | null>(null);
+  const [dispatchTarget, setDispatchTarget] = useState<{
+    order: AdminOrderRecord;
+    mode: 'UPI' | 'CASH' | 'RETRY';
+    previewUrl: string;
+    selectedPrinter: string;
+    printMode: 'SIMPLEX' | 'DUPLEX';
+  } | null>(null);
   const [copiedUpi, setCopiedUpi] = useState(false);
   const [pendingStudioImport, setPendingStudioImport] = useState<StudioImportedDocument | null>(null);
 
@@ -259,6 +269,29 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       });
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Could not open secure asset');
+    } finally {
+      setActionBusyId(null);
+    }
+  };
+
+  const openDispatchPreview = async (order: AdminOrderRecord, mode: 'UPI' | 'CASH' | 'RETRY') => {
+    setErrorMsg('');
+    setActionBusyId(order.id);
+    try {
+      const res = await apiRequest<{ url: string; mime: string }>(
+        `/api/admin/orders/${order.id}/asset-token?kind=PRINT_PDF`,
+        {},
+        { adminToken },
+      );
+      setDispatchTarget({
+        order,
+        mode,
+        previewUrl: res.url,
+        selectedPrinter: dashboard?.settings.selected_printer_name || 'Brother DCP-B7640DWB',
+        printMode: order.print_mode || dashboard?.settings.default_print_mode || 'SIMPLEX',
+      });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Could not load A4 print preview');
     } finally {
       setActionBusyId(null);
     }
@@ -631,7 +664,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         <div className="flex flex-wrap items-center gap-2">
           {/* Segmented View Controls */}
           <div className="inline-flex flex-wrap items-center p-1 bg-slate-200/70 rounded-lg text-xs font-semibold">
-            {(['ORDERS', 'GOV_SERVICES', 'PVC_STUDIO', 'PASSPORT_STUDIO', 'SETTINGS', 'AUDIT'] as AdminTab[]).map((t) => (
+            {(['ORDERS', 'ACCOUNTING', 'DOC_LIBRARY', 'PRINTERS', 'GOV_SERVICES', 'PVC_STUDIO', 'PASSPORT_STUDIO', 'SETTINGS', 'AUDIT'] as AdminTab[]).map((t) => (
               <button
                 key={t}
                 type="button"
@@ -642,15 +675,21 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
               >
                 {t === 'ORDERS'
                   ? 'Orders & Verification'
-                  : t === 'GOV_SERVICES'
-                    ? 'Govt Document Services'
-                    : t === 'PVC_STUDIO'
-                      ? 'PVC & Auto-Crop Studio'
-                      : t === 'PASSPORT_STUDIO'
-                        ? 'Passport Photo Maker'
-                        : t === 'SETTINGS'
-                          ? 'Settings & UPI QR'
-                          : 'Audit Logs'}
+                  : t === 'ACCOUNTING'
+                    ? 'Accounting / हिसाब'
+                    : t === 'DOC_LIBRARY'
+                      ? 'Document Library / लाइब्रेरी'
+                      : t === 'PRINTERS'
+                        ? 'Printers & Diagnostics'
+                        : t === 'GOV_SERVICES'
+                          ? 'Govt Document Services'
+                          : t === 'PVC_STUDIO'
+                            ? 'PVC & Auto-Crop Studio'
+                            : t === 'PASSPORT_STUDIO'
+                              ? 'Passport Photo Maker'
+                              : t === 'SETTINGS'
+                                ? 'Settings & UPI QR'
+                                : 'Audit Logs'}
               </button>
             ))}
           </div>
@@ -690,7 +729,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       )}
 
       {/* 8 Summary KPI Strip (shown on Orders, Settings, Audit views) */}
-      {!['GOV_SERVICES', 'PVC_STUDIO', 'PASSPORT_STUDIO'].includes(tab) && (
+      {!['ACCOUNTING', 'DOC_LIBRARY', 'GOV_SERVICES', 'PVC_STUDIO', 'PASSPORT_STUDIO', 'PRINTERS'].includes(tab) && (
         <section className="grid grid-cols-2 sm:grid-cols-4 gap-3">
           {[
             { label: "Today's Total Orders", value: String(s?.todaysOrders ?? 0) },
@@ -708,6 +747,43 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
             </div>
           ))}
         </section>
+      )}
+
+      {/* ADMIN-ONLY COMPLETE PRINTING & PHOTOCOPY ACCOUNTING DASHBOARD */}
+      {tab === 'ACCOUNTING' && (
+        <AccountingDashboard
+          token={adminToken}
+          onAuthExpired={() => {
+            onAdminTokenChange('');
+            setDashboard(null);
+          }}
+          onRefreshMainDashboard={() => void fetchDashboard(adminToken)}
+        />
+      )}
+
+      {/* ADMIN-ONLY PERMANENT IMPORTANT DOCUMENT LIBRARY */}
+      {tab === 'DOC_LIBRARY' && (
+        <ImportantDocumentLibrary
+          token={adminToken}
+          dashboard={dashboard}
+          onAuthExpired={() => {
+            onAdminTokenChange('');
+            setDashboard(null);
+          }}
+          onRefreshDashboard={() => void fetchDashboard(adminToken)}
+        />
+      )}
+
+      {/* ADMIN-ONLY PRINTER DETECTION, DUAL MAPPING & DIAGNOSTICS */}
+      {tab === 'PRINTERS' && dashboard && (
+        <PrinterDiagnosticsPanel
+          adminToken={adminToken}
+          dashboard={dashboard}
+          onRefreshDashboard={() => fetchDashboard(adminToken)}
+          onOpenEpsonPreview={() => void handleOpenTestCardPreview()}
+          onDispatchEpsonTest={() => handleDispatchTestPrint()}
+          epsonBusy={pvcBusy}
+        />
       )}
 
       {/* ADMIN-ONLY DIRECT GOVERNMENT DOCUMENT SERVICES */}
@@ -730,7 +806,15 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       )}
 
       {/* ADMIN-ONLY PASSPORT PHOTO MAKER & 9-COPY PRINT STUDIO */}
-      {tab === 'PASSPORT_STUDIO' && <PassportPhotoMaker />}
+      {tab === 'PASSPORT_STUDIO' && (
+        <PassportPhotoMaker
+          adminToken={adminToken}
+          epsonPrinterName={dashboard?.settings.pvc_printer_name || 'EPSON L8050 Series'}
+          agentOnline={Boolean(agent?.online)}
+          epsonOnline={Boolean(agent?.pvc_printer_online)}
+          onRefreshDashboard={() => void fetchDashboard(adminToken)}
+        />
+      )}
 
       {/* ORDERS TAB */}
       {tab === 'ORDERS' && (
@@ -850,11 +934,19 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                         </td>
 
                         <td className="py-3 px-4 whitespace-nowrap">
-                          <div className={`text-xs ${getStatusColorClass(o.print_status)}`}>
-                            {formatStatusLabel(o.print_status)}
+                          <div className={`text-xs ${getStatusColorClass(o.print_job?.job_status || o.print_status)}`}>
+                            {formatStatusLabel(o.print_job?.job_status || o.print_status)}
                           </div>
+                          {o.print_job?.assigned_printer && (
+                            <div className="text-[11px] font-mono text-slate-500 mt-0.5 max-w-[180px] truncate" title={o.print_job.assigned_printer}>
+                              {o.print_job.assigned_printer}
+                            </div>
+                          )}
+                          {o.print_job?.spooler_job_id && (
+                            <div className="text-[10px] font-mono text-slate-400">Spooler #{o.print_job.spooler_job_id}</div>
+                          )}
                           {o.print_error_message && (
-                            <div className="text-[11px] text-red-600 max-w-[180px] whitespace-normal mt-0.5">
+                            <div className="text-[11px] text-red-600 max-w-[200px] whitespace-normal mt-0.5">
                               {o.print_error_message}
                             </div>
                           )}
@@ -893,13 +985,22 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                                       o.id,
                                       `/api/admin/orders/${o.id}/verify-payment-and-print`,
                                       {},
-                                      `Payment verified & print queued for ${o.order_code}.`,
+                                      `Payment verified & print queued on ${dashboard?.settings.selected_printer_name || 'Brother A4'} for ${o.order_code}.`,
                                     )
                                   }
                                   className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 rounded-md whitespace-nowrap cursor-pointer"
                                 >
                                   <ShieldCheck className="w-3.5 h-3.5" />
                                   VERIFY PAYMENT &amp; PRINT
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void openDispatchPreview(o, 'UPI')}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-emerald-800 bg-emerald-50 border border-emerald-300 hover:bg-emerald-100 disabled:opacity-60 rounded-md whitespace-nowrap cursor-pointer"
+                                >
+                                  <Printer className="w-3.5 h-3.5" />
+                                  Preview &amp; Select Printer
                                 </button>
                                 <button
                                   type="button"
@@ -917,36 +1018,40 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                             )}
 
                             {awaitingCash && (
-                              <button
-                                type="button"
-                                disabled={isBusy}
-                                onClick={() =>
-                                  runOrderMutation(
-                                    o.id,
-                                    `/api/admin/orders/${o.id}/received-cash-and-print`,
-                                    {},
-                                    `Cash received & print queued for ${o.order_code}.`,
-                                  )
-                                }
-                                className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-bold text-white bg-saffron hover:bg-saffron-dark disabled:opacity-60 rounded-md whitespace-nowrap cursor-pointer"
-                              >
-                                <Check className="w-3.5 h-3.5" />
-                                RECEIVED CASH &amp; PRINT
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() =>
+                                    runOrderMutation(
+                                      o.id,
+                                      `/api/admin/orders/${o.id}/received-cash-and-print`,
+                                      {},
+                                      `Cash received & print queued on ${dashboard?.settings.selected_printer_name || 'Brother A4'} for ${o.order_code}.`,
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-bold text-white bg-saffron hover:bg-saffron-dark disabled:opacity-60 rounded-md whitespace-nowrap cursor-pointer"
+                                >
+                                  <Check className="w-3.5 h-3.5" />
+                                  RECEIVED CASH &amp; PRINT
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void openDispatchPreview(o, 'CASH')}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-saffron bg-orange-50 border border-orange-300 hover:bg-orange-100 disabled:opacity-60 rounded-md whitespace-nowrap cursor-pointer"
+                                >
+                                  <Printer className="w-3.5 h-3.5" />
+                                  Preview &amp; Select Printer
+                                </button>
+                              </>
                             )}
 
                             {canRetryPrint && (
                               <button
                                 type="button"
                                 disabled={isBusy}
-                                onClick={() =>
-                                  runOrderMutation(
-                                    o.id,
-                                    `/api/admin/orders/${o.id}/retry-print`,
-                                    {},
-                                    `Re-queued failed print for ${o.order_code}.`,
-                                  )
-                                }
+                                onClick={() => void openDispatchPreview(o, 'RETRY')}
                                 className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-amber-600 hover:bg-amber-700 rounded-md whitespace-nowrap cursor-pointer"
                               >
                                 <Printer className="w-3.5 h-3.5" />
@@ -1773,6 +1878,145 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
 
       {receiptTarget && (
         <ReceiptModal order={receiptTarget} items={receiptTarget.items} onClose={() => setReceiptTarget(null)} />
+      )}
+
+      {/* ADMIN PRINT PREVIEW & PRINTER SELECTION MODAL */}
+      {dispatchTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-900/65 flex items-center justify-center p-4" role="dialog" aria-modal="true">
+          <div className="bg-white rounded-xl border border-slate-200 max-w-4xl w-full overflow-hidden shadow-2xl">
+            <div className="flex items-center justify-between px-5 py-3.5 bg-royalblue text-white">
+              <span className="font-semibold text-sm">
+                Print Preview &amp; Printer Routing — {dispatchTarget.order.order_code} ({dispatchTarget.order.total_a4_sheets} A4 × {dispatchTarget.order.copies}x)
+              </span>
+              <button
+                type="button"
+                onClick={() => setDispatchTarget(null)}
+                className="p-1 hover:bg-white/15 rounded cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+              <div className="lg:col-span-7 bg-slate-100 rounded-lg border border-slate-300 overflow-hidden">
+                <iframe
+                  src={dispatchTarget.previewUrl}
+                  title={`A4 Print Preview ${dispatchTarget.order.order_code}`}
+                  className="w-full h-[58vh] bg-white"
+                />
+              </div>
+              <div className="lg:col-span-5 space-y-4 text-xs">
+                <div className="border border-slate-200 rounded-lg p-3.5 space-y-1.5 bg-slate-50">
+                  <p className="font-bold text-royalblue">Order Summary</p>
+                  <p>Customer: <strong>{dispatchTarget.order.customer_name || 'Walk-in Customer'}</strong></p>
+                  <p>
+                    Sheets &amp; Amount:{' '}
+                    <strong className="font-mono tabular-nums">
+                      {dispatchTarget.order.total_a4_sheets} A4 × {dispatchTarget.order.copies} copies ={' '}
+                      {formatRupees(dispatchTarget.order.total_amount_paise)}
+                    </strong>
+                  </p>
+                  <p>Payment Status: <strong className={getStatusColorClass(dispatchTarget.order.payment_status)}>{formatStatusLabel(dispatchTarget.order.payment_status)}</strong></p>
+                </div>
+
+                <div className="space-y-3">
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">Target Windows Printer</label>
+                    <select
+                      value={dispatchTarget.selectedPrinter}
+                      onChange={(e) =>
+                        setDispatchTarget({ ...dispatchTarget, selectedPrinter: e.target.value })
+                      }
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white font-mono text-xs"
+                    >
+                      {Array.from(
+                        new Set([
+                          dashboard?.settings.selected_printer_name || 'Brother DCP-B7640DWB',
+                          ...(dashboard?.agent.installed_printers || []),
+                          dashboard?.settings.pvc_printer_name || 'EPSON L8050 Series',
+                        ].filter(Boolean)),
+                      ).map((pName) => (
+                        <option key={pName} value={pName}>
+                          {pName}
+                          {pName === dashboard?.settings.selected_printer_name ? ' (Mapped Brother A4 Default)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="block font-semibold text-slate-700 mb-1">Print Sides</label>
+                    <select
+                      value={dispatchTarget.printMode}
+                      onChange={(e) =>
+                        setDispatchTarget({
+                          ...dispatchTarget,
+                          printMode: e.target.value as 'SIMPLEX' | 'DUPLEX',
+                        })
+                      }
+                      className="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white text-xs"
+                    >
+                      <option value="SIMPLEX">Single-Sided (Simplex)</option>
+                      <option value="DUPLEX">Double-Sided (Duplex)</option>
+                    </select>
+                  </div>
+                </div>
+
+                {!agent?.online && (
+                  <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-lg p-2.5">
+                    Windows Print Agent is currently offline. Confirming will mark payment verified and queue the job safely until the agent reconnects.
+                  </div>
+                )}
+
+                <div className="pt-2 flex flex-col gap-2">
+                  <button
+                    type="button"
+                    disabled={actionBusyId === dispatchTarget.order.id}
+                    onClick={async () => {
+                      const target = dispatchTarget;
+                      setDispatchTarget(null);
+                      const endpoint =
+                        target.mode === 'UPI'
+                          ? `/api/admin/orders/${target.order.id}/verify-payment-and-print`
+                          : target.mode === 'CASH'
+                            ? `/api/admin/orders/${target.order.id}/received-cash-and-print`
+                            : `/api/admin/orders/${target.order.id}/retry-print`;
+                      const okMsg =
+                        target.mode === 'UPI'
+                          ? `UPI verified & dispatched ${target.order.order_code} to ${target.selectedPrinter}.`
+                          : target.mode === 'CASH'
+                            ? `Cash received & dispatched ${target.order.order_code} to ${target.selectedPrinter}.`
+                            : `Re-queued ${target.order.order_code} to ${target.selectedPrinter}.`;
+                      await runOrderMutation(
+                        target.order.id,
+                        endpoint,
+                        {
+                          assigned_printer: target.selectedPrinter,
+                          print_mode: target.printMode,
+                        },
+                        okMsg,
+                      );
+                    }}
+                    className="w-full inline-flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold py-2.5 px-4 rounded-lg cursor-pointer"
+                  >
+                    <Printer className="w-4 h-4" />
+                    {dispatchTarget.mode === 'UPI'
+                      ? 'Confirm UPI & Send to Printer'
+                      : dispatchTarget.mode === 'CASH'
+                        ? 'Confirm Cash Received & Send to Printer'
+                        : 'Send Retry Job to Printer'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setDispatchTarget(null)}
+                    className="w-full py-2 text-slate-600 border border-slate-300 rounded-lg font-semibold hover:bg-slate-50 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* EPSON L8050 TEST CARD PRINT PREVIEW MODAL */}
