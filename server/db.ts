@@ -12,9 +12,41 @@ db.pragma('journal_mode = WAL');
 db.pragma('foreign_keys = ON');
 db.pragma('busy_timeout = 5000');
 
-const migrationPath = path.resolve('./db/migrations/001_aviraj_counter_init.sql');
-const migrationSql = fs.readFileSync(migrationPath, 'utf8');
-db.exec(migrationSql);
+// Run additive migrations idempotently
+const migrationFiles = [
+  './db/migrations/001_aviraj_counter_init.sql',
+  './db/migrations/002_epson_l8050_pvc_preset.sql',
+];
+for (const rel of migrationFiles) {
+  const migrationSql = fs.readFileSync(path.resolve(rel), 'utf8');
+  db.exec(migrationSql);
+}
+
+// Additive column helper (idempotent on existing SQLite databases)
+function ensureColumn(tableName: string, columnName: string, definitionSql: string) {
+  const cols = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === columnName)) {
+    db.exec(`ALTER TABLE ${tableName} ADD COLUMN ${columnName} ${definitionSql}`);
+  }
+}
+
+// Additive columns on counter_settings for EPSON L8050 PVC ID CARD Preset
+ensureColumn('counter_settings', 'pvc_printer_preset', "TEXT NOT NULL DEFAULT 'EPSON_L8050_PVC'");
+ensureColumn('counter_settings', 'pvc_printer_name', "TEXT NOT NULL DEFAULT 'EPSON L8050 Series'");
+ensureColumn('counter_settings', 'pvc_card_width_mm', 'REAL NOT NULL DEFAULT 86.0');
+ensureColumn('counter_settings', 'pvc_card_height_mm', 'REAL NOT NULL DEFAULT 54.0');
+ensureColumn('counter_settings', 'pvc_orientation', "TEXT NOT NULL DEFAULT 'LANDSCAPE'");
+ensureColumn('counter_settings', 'pvc_print_quality', "TEXT NOT NULL DEFAULT 'HIGH'");
+ensureColumn('counter_settings', 'pvc_default_side_mode', "TEXT NOT NULL DEFAULT 'BOTH_MANUAL_DUPLEX'");
+ensureColumn('counter_settings', 'pvc_manual_duplex_confirm', 'INTEGER NOT NULL DEFAULT 1');
+ensureColumn('counter_settings', 'pvc_tray_verified', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('counter_settings', 'pvc_preferred_default', 'INTEGER NOT NULL DEFAULT 1');
+
+// Additive columns on agent_heartbeats for dual printer reporting (Brother A4 + Epson L8050 PVC)
+ensureColumn('agent_heartbeats', 'pvc_printer_name', "TEXT NOT NULL DEFAULT 'EPSON L8050 Series'");
+ensureColumn('agent_heartbeats', 'pvc_printer_online', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('agent_heartbeats', 'pvc_printer_status_text', "TEXT NOT NULL DEFAULT 'Not Configured'");
+ensureColumn('agent_heartbeats', 'installed_printers_json', "TEXT NOT NULL DEFAULT '[]'");
 
 export interface CounterSettingsRow {
   id: number;
@@ -34,6 +66,16 @@ export interface CounterSettingsRow {
   printer_connection_mode: 'USB' | 'WIFI';
   default_print_mode: 'SIMPLEX' | 'DUPLEX';
   document_retention_hours: number;
+  pvc_printer_preset: string;
+  pvc_printer_name: string;
+  pvc_card_width_mm: number;
+  pvc_card_height_mm: number;
+  pvc_orientation: 'LANDSCAPE';
+  pvc_print_quality: 'STANDARD' | 'HIGH' | 'BEST_PHOTO';
+  pvc_default_side_mode: 'BOTH_MANUAL_DUPLEX' | 'FRONT_ONLY' | 'BACK_ONLY';
+  pvc_manual_duplex_confirm: number;
+  pvc_tray_verified: number;
+  pvc_preferred_default: number;
   updated_by: string | null;
   updated_at: string;
 }
@@ -77,6 +119,34 @@ export interface PrintOrderItemRow {
   actual_a4_sheets: number;
   sort_order: number;
   created_at: string;
+}
+
+export interface PvcPrintJobRow {
+  id: number;
+  job_code: string;
+  idempotency_key: string;
+  session_group_id: string;
+  doc_type: string;
+  side: 'FRONT' | 'BACK' | 'TEST';
+  printer_preset: string;
+  assigned_printer: string;
+  card_width_mm: number;
+  card_height_mm: number;
+  orientation: 'LANDSCAPE';
+  print_quality: 'STANDARD' | 'HIGH' | 'BEST_PHOTO';
+  dpi: number;
+  scale_percent: number;
+  ephemeral_pdf_relpath: string;
+  spooler_status: 'QUEUED' | 'DISPATCHED' | 'PRINTING' | 'SPOOLER_SUBMITTED' | 'SPOOLER_DELIVERED' | 'FAILED' | 'CANCELLED';
+  spooler_job_id: string | null;
+  spooler_message: string | null;
+  physical_confirmed: number;
+  physical_confirmed_at: string | null;
+  physical_confirmed_by: string | null;
+  attempts: number;
+  created_by_admin: string;
+  created_at: string;
+  updated_at: string;
 }
 
 export function getSettings(): CounterSettingsRow {

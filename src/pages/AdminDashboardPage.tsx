@@ -18,16 +18,24 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import type { AdminDashboardData, AdminOrderRecord } from '../types';
+import type { AdminDashboardData, AdminOrderRecord, PvcPrintJobRecord } from '../types';
 import { apiRequest, formatRupees, formatStatusLabel, getStatusColorClass } from '../lib/api';
 import { ReceiptModal } from '../components/ReceiptModal';
+import { AadhaarPvcStudio, StudioImportedDocument } from '../components/AadhaarPvcStudio';
+import { GovDocumentServices } from '../components/GovDocumentServices';
+import { PassportPhotoMaker } from '../components/PassportPhotoMaker';
+import {
+  EPSON_L8050_PRESET,
+  generateEpsonL8050TestCardBundle,
+  type PvcDocumentType,
+} from '../lib/aadhaarPvcEngine';
 
 interface AdminDashboardPageProps {
   adminToken: string;
   onAdminTokenChange: (token: string) => void;
 }
 
-type AdminTab = 'ORDERS' | 'SETTINGS' | 'AUDIT';
+type AdminTab = 'ORDERS' | 'GOV_SERVICES' | 'PVC_STUDIO' | 'PASSPORT_STUDIO' | 'SETTINGS' | 'AUDIT';
 type OrderFilter = 'ALL' | 'UPI_PENDING' | 'CASH_PENDING' | 'QUEUE' | 'COMPLETED' | 'FAILED';
 
 export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
@@ -58,6 +66,17 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   const [rejectReason, setRejectReason] = useState('');
   const [receiptTarget, setReceiptTarget] = useState<AdminOrderRecord | null>(null);
   const [copiedUpi, setCopiedUpi] = useState(false);
+  const [pendingStudioImport, setPendingStudioImport] = useState<StudioImportedDocument | null>(null);
+
+  const handleImportToPvcStudio = useCallback((docType: PvcDocumentType, file?: File, sourceNote?: string) => {
+    setPendingStudioImport({
+      id: Date.now(),
+      docType,
+      file,
+      sourceNote,
+    });
+    setTab('PVC_STUDIO');
+  }, []);
 
   const [settingsForm, setSettingsForm] = useState({
     price_per_sheet_rupees: 10,
@@ -74,6 +93,48 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     document_retention_hours: 24,
   });
   const [qrFile, setQrFile] = useState<File | null>(null);
+
+  const [pvcSettingsForm, setPvcSettingsForm] = useState({
+    pvc_printer_preset: 'EPSON_L8050_PVC' as 'EPSON_L8050_PVC' | 'STANDARD_PVC_600DPI',
+    pvc_printer_name: 'EPSON L8050 Series',
+    pvc_card_width_mm: EPSON_L8050_PRESET.widthMm as number,
+    pvc_card_height_mm: EPSON_L8050_PRESET.heightMm as number,
+    pvc_orientation: 'LANDSCAPE' as const,
+    pvc_print_quality: 'HIGH' as 'STANDARD' | 'HIGH' | 'BEST_PHOTO',
+    pvc_default_side_mode: 'BOTH_MANUAL_DUPLEX' as 'BOTH_MANUAL_DUPLEX' | 'FRONT_ONLY' | 'BACK_ONLY',
+    pvc_manual_duplex_confirm: true,
+    pvc_tray_verified: false,
+    pvc_preferred_default: true,
+  });
+  const [pvcBusy, setPvcBusy] = useState(false);
+  const [pvcJobActionId, setPvcJobActionId] = useState<number | null>(null);
+  const [testCardPreview, setTestCardPreview] = useState<{
+    previewUrl: string;
+    pdfUrl: string;
+    pdfBytes: Uint8Array;
+    widthPx: number;
+    heightPx: number;
+    filename: string;
+  } | null>(null);
+
+  const closeTestCardPreview = useCallback(() => {
+    setTestCardPreview((prev) => {
+      if (prev) {
+        URL.revokeObjectURL(prev.previewUrl);
+        URL.revokeObjectURL(prev.pdfUrl);
+      }
+      return null;
+    });
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (testCardPreview) {
+        URL.revokeObjectURL(testCardPreview.previewUrl);
+        URL.revokeObjectURL(testCardPreview.pdfUrl);
+      }
+    };
+  }, [testCardPreview]);
 
   const fetchDashboard = useCallback(async (token: string) => {
     try {
@@ -92,6 +153,19 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         printer_connection_mode: data.settings.printer_connection_mode,
         default_print_mode: data.settings.default_print_mode,
         document_retention_hours: data.settings.document_retention_hours,
+      });
+      setPvcSettingsForm({
+        pvc_printer_preset:
+          data.settings.pvc_printer_preset === 'STANDARD_PVC_600DPI' ? 'STANDARD_PVC_600DPI' : 'EPSON_L8050_PVC',
+        pvc_printer_name: data.settings.pvc_printer_name || 'EPSON L8050 Series',
+        pvc_card_width_mm: data.settings.pvc_card_width_mm || EPSON_L8050_PRESET.widthMm,
+        pvc_card_height_mm: data.settings.pvc_card_height_mm || EPSON_L8050_PRESET.heightMm,
+        pvc_orientation: 'LANDSCAPE',
+        pvc_print_quality: data.settings.pvc_print_quality || 'HIGH',
+        pvc_default_side_mode: data.settings.pvc_default_side_mode || 'BOTH_MANUAL_DUPLEX',
+        pvc_manual_duplex_confirm: data.settings.pvc_manual_duplex_confirm !== false,
+        pvc_tray_verified: Boolean(data.settings.pvc_tray_verified),
+        pvc_preferred_default: data.settings.pvc_preferred_default !== false,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to load dashboard';
@@ -257,6 +331,128 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
     }
   };
 
+  const handleSavePvcSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErrorMsg('');
+    setSuccessMsg('');
+    setPvcBusy(true);
+    try {
+      await apiRequest(
+        '/api/admin/pvc-settings',
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(pvcSettingsForm),
+        },
+        { adminToken },
+      );
+      setSuccessMsg('EPSON L8050 – PVC ID CARD printer preset saved successfully.');
+      await fetchDashboard(adminToken);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save Epson L8050 preset');
+    } finally {
+      setPvcBusy(false);
+    }
+  };
+
+  const handleOpenTestCardPreview = async () => {
+    setErrorMsg('');
+    setPvcBusy(true);
+    try {
+      const bundle = await generateEpsonL8050TestCardBundle();
+      setTestCardPreview((prev) => {
+        if (prev) {
+          URL.revokeObjectURL(prev.previewUrl);
+          URL.revokeObjectURL(prev.pdfUrl);
+        }
+        return bundle;
+      });
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to generate Epson L8050 test card preview');
+    } finally {
+      setPvcBusy(false);
+    }
+  };
+
+  const handleDispatchTestPrint = async (existingPdfBytes?: Uint8Array, existingFilename?: string) => {
+    setErrorMsg('');
+    setSuccessMsg('');
+    setPvcBusy(true);
+    try {
+      let pdfBytes = existingPdfBytes;
+      let filename = existingFilename || 'epson-l8050-pvc-86x54mm-test-card.pdf';
+      if (!pdfBytes) {
+        const bundle = await generateEpsonL8050TestCardBundle();
+        pdfBytes = bundle.pdfBytes;
+        filename = bundle.filename;
+        URL.revokeObjectURL(bundle.previewUrl);
+        URL.revokeObjectURL(bundle.pdfUrl);
+      }
+
+      const form = new FormData();
+      form.append('card_pdf', new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' }), filename);
+      form.append('side', 'TEST');
+      form.append('doc_type', 'TEST_CALIBRATION');
+      form.append('printer_name', pvcSettingsForm.pvc_printer_name || 'EPSON L8050 Series');
+      form.append('print_quality', pvcSettingsForm.pvc_print_quality);
+      form.append('session_group_id', `test-${Date.now()}`);
+      form.append('idempotency_key', `epson-l8050-test-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
+
+      const res = await apiRequest<{ job: PvcPrintJobRecord }>(
+        '/api/admin/pvc-print/dispatch',
+        { method: 'POST', body: form },
+        { adminToken },
+      );
+
+      setSuccessMsg(
+        `Test Print queued (${res.job.job_code}) for ${res.job.assigned_printer} at 86 × 54 mm Landscape (300 DPI, 100% scale). Check Windows Print Agent & confirm physical card alignment before production printing.`,
+      );
+      await fetchDashboard(adminToken);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to queue Epson L8050 Test Print');
+    } finally {
+      setPvcBusy(false);
+    }
+  };
+
+  const handleConfirmPvcPhysical = async (job: PvcPrintJobRecord) => {
+    setErrorMsg('');
+    setSuccessMsg('');
+    setPvcJobActionId(job.id);
+    try {
+      await apiRequest(
+        `/api/admin/pvc-print/${job.id}/confirm-physical`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) },
+        { adminToken },
+      );
+      setSuccessMsg(`Physically confirmed ${job.job_code} (${job.side}). Ephemeral card PDF cleared.`);
+      await fetchDashboard(adminToken);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to confirm physical PVC print');
+    } finally {
+      setPvcJobActionId(null);
+    }
+  };
+
+  const handleCancelPvcJob = async (job: PvcPrintJobRecord) => {
+    setErrorMsg('');
+    setSuccessMsg('');
+    setPvcJobActionId(job.id);
+    try {
+      await apiRequest(
+        `/api/admin/pvc-print/${job.id}/cancel`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) },
+        { adminToken },
+      );
+      setSuccessMsg(`Cancelled PVC print job ${job.job_code}.`);
+      await fetchDashboard(adminToken);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to cancel PVC job');
+    } finally {
+      setPvcJobActionId(null);
+    }
+  };
+
   const filteredOrders = useMemo(() => {
     const orders = dashboard?.orders || [];
     const q = searchQuery.trim().toLowerCase();
@@ -416,13 +612,26 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
             <span className={agent?.online ? 'text-emerald-700 font-semibold' : 'text-red-700 font-semibold'}>
               Windows Print Agent: {agent?.online ? `Online (${agent.printer_name})` : 'Offline — Approved jobs queued'}
             </span>
+            <span aria-hidden="true">·</span>
+            <span
+              className={
+                agent?.online && agent.pvc_printer_online
+                  ? 'text-emerald-700 font-semibold'
+                  : 'text-amber-700 font-semibold'
+              }
+            >
+              PVC Printer:{' '}
+              {agent?.online
+                ? `${agent.pvc_printer_name} (${agent.pvc_printer_online ? 'Ready' : agent.pvc_printer_status_text})`
+                : `${dashboard?.settings.pvc_printer_name || 'EPSON L8050 Series'} (Agent Offline)`}
+            </span>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           {/* Segmented View Controls */}
-          <div className="inline-flex items-center p-1 bg-slate-200/70 rounded-lg text-xs font-semibold">
-            {(['ORDERS', 'SETTINGS', 'AUDIT'] as AdminTab[]).map((t) => (
+          <div className="inline-flex flex-wrap items-center p-1 bg-slate-200/70 rounded-lg text-xs font-semibold">
+            {(['ORDERS', 'GOV_SERVICES', 'PVC_STUDIO', 'PASSPORT_STUDIO', 'SETTINGS', 'AUDIT'] as AdminTab[]).map((t) => (
               <button
                 key={t}
                 type="button"
@@ -431,7 +640,17 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                   tab === t ? 'bg-white text-royalblue shadow-xs' : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                {t === 'ORDERS' ? 'Orders & Verification' : t === 'SETTINGS' ? 'Settings & UPI QR' : 'Audit Logs'}
+                {t === 'ORDERS'
+                  ? 'Orders & Verification'
+                  : t === 'GOV_SERVICES'
+                    ? 'Govt Document Services'
+                    : t === 'PVC_STUDIO'
+                      ? 'PVC & Auto-Crop Studio'
+                      : t === 'PASSPORT_STUDIO'
+                        ? 'Passport Photo Maker'
+                        : t === 'SETTINGS'
+                          ? 'Settings & UPI QR'
+                          : 'Audit Logs'}
               </button>
             ))}
           </div>
@@ -470,24 +689,48 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         </div>
       )}
 
-      {/* 8 Summary KPI Strip */}
-      <section className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-        {[
-          { label: "Today's Total Orders", value: String(s?.todaysOrders ?? 0) },
-          { label: 'UPI Payments Received', value: formatRupees(s?.upiReceivedPaise ?? 0) },
-          { label: 'Cash Payments Received', value: formatRupees(s?.cashReceivedPaise ?? 0) },
-          { label: 'Pending Payments', value: String(s?.pendingPayments ?? 0) },
-          { label: 'Total Printing Sheets', value: String(s?.totalSheets ?? 0) },
-          { label: 'Total Revenue', value: formatRupees(s?.totalRevenuePaise ?? 0) },
-          { label: 'Completed Prints', value: String(s?.completedPrints ?? 0) },
-          { label: 'Failed Prints', value: String(s?.failedPrints ?? 0) },
-        ].map((metric) => (
-          <div key={metric.label} className="bg-white border border-slate-200 rounded-xl px-4 py-3.5">
-            <p className="text-xs text-slate-500">{metric.label}</p>
-            <p className="text-xl font-extrabold font-mono tabular-nums text-royalblue mt-1">{metric.value}</p>
-          </div>
-        ))}
-      </section>
+      {/* 8 Summary KPI Strip (shown on Orders, Settings, Audit views) */}
+      {!['GOV_SERVICES', 'PVC_STUDIO', 'PASSPORT_STUDIO'].includes(tab) && (
+        <section className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          {[
+            { label: "Today's Total Orders", value: String(s?.todaysOrders ?? 0) },
+            { label: 'UPI Payments Received', value: formatRupees(s?.upiReceivedPaise ?? 0) },
+            { label: 'Cash Payments Received', value: formatRupees(s?.cashReceivedPaise ?? 0) },
+            { label: 'Pending Payments', value: String(s?.pendingPayments ?? 0) },
+            { label: 'Total Printing Sheets', value: String(s?.totalSheets ?? 0) },
+            { label: 'Total Revenue', value: formatRupees(s?.totalRevenuePaise ?? 0) },
+            { label: 'Completed Prints', value: String(s?.completedPrints ?? 0) },
+            { label: 'Failed Prints', value: String(s?.failedPrints ?? 0) },
+          ].map((metric) => (
+            <div key={metric.label} className="bg-white border border-slate-200 rounded-xl px-4 py-3.5">
+              <p className="text-xs text-slate-500">{metric.label}</p>
+              <p className="text-xl font-extrabold font-mono tabular-nums text-royalblue mt-1">{metric.value}</p>
+            </div>
+          ))}
+        </section>
+      )}
+
+      {/* ADMIN-ONLY DIRECT GOVERNMENT DOCUMENT SERVICES */}
+      {tab === 'GOV_SERVICES' && (
+        <GovDocumentServices onImportToPvcStudio={handleImportToPvcStudio} />
+      )}
+
+      {/* ADMIN-ONLY ALL-DOCUMENT PVC & AUTO-CROP STUDIO */}
+      {tab === 'PVC_STUDIO' && (
+        <AadhaarPvcStudio
+          adminToken={adminToken}
+          pvcSettings={dashboard?.settings}
+          agentOnline={Boolean(agent?.online)}
+          pvcPrinterOnline={Boolean(agent?.pvc_printer_online)}
+          pvcPrinterStatusText={agent?.pvc_printer_status_text || 'Not Connected'}
+          importedDocument={pendingStudioImport}
+          onConsumeImport={() => setPendingStudioImport(null)}
+          onRefreshDashboard={() => void fetchDashboard(adminToken)}
+        />
+      )}
+
+      {/* ADMIN-ONLY PASSPORT PHOTO MAKER & 9-COPY PRINT STUDIO */}
+      {tab === 'PASSPORT_STUDIO' && <PassportPhotoMaker />}
 
       {/* ORDERS TAB */}
       {tab === 'ORDERS' && (
@@ -994,9 +1237,23 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                   {dashboard?.agent_token_configured ? 'Yes (PRINT_AGENT_TOKEN set)' : 'Not configured yet'}
                 </strong>
               </p>
+              <div className="grid grid-cols-1 gap-2 bg-slate-50 border border-slate-200 rounded-lg p-3">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-700">A4 Printer (Brother):</span>
+                  <span className={agent?.online && agent.printer_online ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-semibold'}>
+                    {agent?.online ? `${agent.printer_name} · ${agent.printer_status_text}` : 'Agent Offline'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-slate-700">PVC Printer (Epson L8050):</span>
+                  <span className={agent?.online && agent.pvc_printer_online ? 'text-emerald-700 font-semibold' : 'text-amber-700 font-semibold'}>
+                    {agent?.online ? `${agent.pvc_printer_name} · ${agent.pvc_printer_status_text}` : 'Agent Offline'}
+                  </span>
+                </div>
+              </div>
               {!dashboard?.agent_token_configured && (
                 <p className="text-slate-600 leading-relaxed">
-                  Set <code className="font-mono bg-slate-100 px-1 py-0.5 rounded">PRINT_AGENT_TOKEN</code> in server environment secrets and match it in <code className="font-mono bg-slate-100 px-1 py-0.5 rounded">print-agent/.env</code> on your Windows 10 shop PC to connect Brother DCP-B7640DWB.
+                  Set <code className="font-mono bg-slate-100 px-1 py-0.5 rounded">PRINT_AGENT_TOKEN</code> in server environment secrets and match it in <code className="font-mono bg-slate-100 px-1 py-0.5 rounded">print-agent/.env</code> on your Windows 10 shop PC to connect Brother DCP-B7640DWB and EPSON L8050.
                 </p>
               )}
               <p className="text-slate-500">
@@ -1005,6 +1262,324 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                   {agent?.last_seen_at ? new Date(agent.last_seen_at).toLocaleString('en-IN') : 'Never connected'}
                 </span>
               </p>
+            </div>
+          </div>
+
+          {/* FULL-WIDTH DEDICATED EPSON L8050 – PVC ID CARD PRINTER PRESET SETTINGS */}
+          <div className="lg:col-span-12 bg-white border border-slate-200 rounded-xl p-6 space-y-5 text-sm">
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
+              <div>
+                <h2 className="text-base font-bold text-royalblue flex items-center gap-2">
+                  <Printer className="w-4 h-4 text-saffron" />
+                  EPSON L8050 – PVC ID CARD Printer Preset Settings
+                </h2>
+                <p className="text-xs text-slate-600 mt-0.5">
+                  Dedicated CR80 PVC ID card configuration matching Epson Photo+ (Card 54 × 86 mm · Landscape · 300 DPI · 1016 × 638 px · 100% Scale · Safe Two-Pass Manual Duplex).
+                </p>
+              </div>
+              <span className="font-mono text-xs font-semibold text-royalblue bg-blue-50 border border-blue-200 px-3 py-1 rounded-md">
+                86 × 54 mm · 300 DPI · 1016 × 638 px
+              </span>
+            </div>
+
+            {/* Hardware Safety Warning Banner */}
+            <div className="bg-amber-50 border border-amber-300 rounded-lg p-3.5 text-xs text-amber-950 flex items-start gap-2.5">
+              <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+              <div className="space-y-1">
+                <p className="font-bold">Hardware &amp; Media Safety Notice (Epson EcoTank L8050)</p>
+                <p className="leading-relaxed">
+                  Use <strong>ONLY Epson-supported white inkjet-printable coated PVC cards (0.76 mm thickness)</strong> loaded in the <strong>compatible Epson ID Card Tray</strong>. Never feed ordinary/uncoated PVC cards through the regular paper feeder. Browser printing cannot directly override Epson Photo+ or Windows ID Card Tray settings — use the <strong>Windows Local Print Agent</strong> or export the exact <code className="font-mono">86 × 54 mm</code> PDF/JPGs into <strong>Epson Photo+</strong> (Paper Size: <em>Card 54 × 86 mm</em>, Orientation: <em>Landscape</em>, Layout: <em>2-Sided</em>). Always run a <strong>Test Print</strong> to verify driver and tray alignment before production printing.
+                </p>
+              </div>
+            </div>
+
+            <form onSubmit={handleSavePvcSettings} className="space-y-5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                <div>
+                  <label htmlFor="pvc-printer-preset" className="block text-xs font-semibold text-slate-700 mb-1">
+                    PVC Printer Preset
+                  </label>
+                  <select
+                    id="pvc-printer-preset"
+                    value={pvcSettingsForm.pvc_printer_preset}
+                    onChange={(e) => {
+                      const next = e.target.value as 'EPSON_L8050_PVC' | 'STANDARD_PVC_600DPI';
+                      setPvcSettingsForm({
+                        ...pvcSettingsForm,
+                        pvc_printer_preset: next,
+                        pvc_card_width_mm: next === 'EPSON_L8050_PVC' ? 86.0 : 85.6,
+                        pvc_card_height_mm: 54.0,
+                      });
+                    }}
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white"
+                  >
+                    <option value="EPSON_L8050_PVC">EPSON L8050 – PVC ID CARD (86 × 54 mm · 300 DPI)</option>
+                    <option value="STANDARD_PVC_600DPI">Standard PVC Archive (85.6 × 54 mm · 600 DPI)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="pvc-printer-name" className="block text-xs font-semibold text-slate-700 mb-1">
+                    Installed Windows PVC Printer Selection
+                  </label>
+                  <input
+                    id="pvc-printer-name"
+                    list="installed-windows-printers"
+                    type="text"
+                    value={pvcSettingsForm.pvc_printer_name}
+                    onChange={(e) => setPvcSettingsForm({ ...pvcSettingsForm, pvc_printer_name: e.target.value })}
+                    placeholder="EPSON L8050 Series"
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2"
+                  />
+                  <datalist id="installed-windows-printers">
+                    <option value="EPSON L8050 Series" />
+                    {(agent?.installed_printers || []).map((p) => (
+                      <option key={p} value={p} />
+                    ))}
+                  </datalist>
+                  {agent?.installed_printers && agent.installed_printers.length > 0 && (
+                    <p className="text-[11px] text-slate-500 mt-1">
+                      Detected on shop PC: {agent.installed_printers.join(', ')}
+                    </p>
+                  )}
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    PVC Card Size &amp; Orientation
+                  </label>
+                  <div className="w-full border border-slate-200 bg-slate-50 rounded-lg px-3 py-2 font-mono text-xs text-slate-800">
+                    {pvcSettingsForm.pvc_card_width_mm} × {pvcSettingsForm.pvc_card_height_mm} mm · CR80 · Landscape · 100% Scale
+                  </div>
+                </div>
+
+                <div>
+                  <label htmlFor="pvc-print-quality" className="block text-xs font-semibold text-slate-700 mb-1">
+                    Print Quality
+                  </label>
+                  <select
+                    id="pvc-print-quality"
+                    value={pvcSettingsForm.pvc_print_quality}
+                    onChange={(e) =>
+                      setPvcSettingsForm({
+                        ...pvcSettingsForm,
+                        pvc_print_quality: e.target.value as 'STANDARD' | 'HIGH' | 'BEST_PHOTO',
+                      })
+                    }
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white"
+                  >
+                    <option value="STANDARD">Standard (Fast Coated PVC)</option>
+                    <option value="HIGH">High (Recommended CR80 Sharp Text/QR)</option>
+                    <option value="BEST_PHOTO">Best Photo (Maximum Inkjet Photo Fidelity)</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label htmlFor="pvc-side-mode" className="block text-xs font-semibold text-slate-700 mb-1">
+                    Default Front / Back Selection
+                  </label>
+                  <select
+                    id="pvc-side-mode"
+                    value={pvcSettingsForm.pvc_default_side_mode}
+                    onChange={(e) =>
+                      setPvcSettingsForm({
+                        ...pvcSettingsForm,
+                        pvc_default_side_mode: e.target.value as 'BOTH_MANUAL_DUPLEX' | 'FRONT_ONLY' | 'BACK_ONLY',
+                      })
+                    }
+                    className="w-full border border-slate-300 rounded-lg px-3 py-2 bg-white"
+                  >
+                    <option value="BOTH_MANUAL_DUPLEX">Both Sides (Safe Two-Pass Manual Flip)</option>
+                    <option value="FRONT_ONLY">Front Side Only</option>
+                    <option value="BACK_ONLY">Back Side Only</option>
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1">
+                    Supported Media &amp; A4 Fallback Policy
+                  </label>
+                  <div className="w-full border border-slate-200 bg-slate-50 rounded-lg px-3 py-2 text-xs text-slate-700">
+                    0.76 mm Coated PVC · <strong>No Silent A4 Fallback</strong>
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-2.5 pt-1">
+                <label className="flex items-start gap-2.5 text-xs text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5"
+                    checked={pvcSettingsForm.pvc_manual_duplex_confirm}
+                    onChange={(e) =>
+                      setPvcSettingsForm({ ...pvcSettingsForm, pvc_manual_duplex_confirm: e.target.checked })
+                    }
+                  />
+                  <span>
+                    <strong>Manual Duplex Confirmation (Required for L8050):</strong> Pause after Pass 1 (Front), display tray remove/flip/reinsert steps, and wait for explicit Admin confirmation before unlocking Pass 2 (Back).
+                  </span>
+                </label>
+
+                <label className="flex items-start gap-2.5 text-xs text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5"
+                    checked={pvcSettingsForm.pvc_preferred_default}
+                    onChange={(e) =>
+                      setPvcSettingsForm({ ...pvcSettingsForm, pvc_preferred_default: e.target.checked })
+                    }
+                  />
+                  <span>
+                    <strong>Save EPSON L8050 – PVC ID CARD as preferred PVC printer preset</strong> across PVC &amp; Auto-Crop Studio.
+                  </span>
+                </label>
+
+                <label className="flex items-start gap-2.5 text-xs text-slate-800 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    className="mt-0.5"
+                    checked={pvcSettingsForm.pvc_tray_verified}
+                    onChange={(e) => setPvcSettingsForm({ ...pvcSettingsForm, pvc_tray_verified: e.target.checked })}
+                  />
+                  <span>
+                    <strong>Driver &amp; ID Card Tray Verified:</strong> I have confirmed the Epson L8050 Windows driver uses exact <code className="font-mono">Card 54 × 86 mm</code> (Landscape, 100% scale) and only white inkjet-coated 0.76 mm PVC cards are loaded in the Epson ID Card Tray.
+                  </span>
+                </label>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 pt-1">
+                <button
+                  type="submit"
+                  disabled={pvcBusy}
+                  className="bg-royalblue hover:bg-royalblue-dark disabled:opacity-60 text-white font-semibold px-5 py-2.5 rounded-lg transition-colors cursor-pointer"
+                >
+                  {pvcBusy ? 'Saving...' : 'Save Epson L8050 Preset'}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={pvcBusy}
+                  onClick={handleOpenTestCardPreview}
+                  className="inline-flex items-center gap-1.5 bg-white hover:bg-slate-50 border border-slate-300 text-slate-800 font-semibold px-4 py-2.5 rounded-lg transition-colors cursor-pointer"
+                >
+                  <Eye className="w-4 h-4 text-royalblue" />
+                  Print Preview (86 × 54 mm)
+                </button>
+
+                <button
+                  type="button"
+                  disabled={pvcBusy}
+                  onClick={() => void handleDispatchTestPrint()}
+                  className="inline-flex items-center gap-1.5 bg-saffron hover:bg-saffron-dark disabled:opacity-60 text-white font-semibold px-4 py-2.5 rounded-lg transition-colors cursor-pointer"
+                >
+                  <Printer className="w-4 h-4" />
+                  Test Print (Alignment Card)
+                </button>
+              </div>
+            </form>
+
+            {/* Recent Epson L8050 PVC Print Jobs (Spooler Status strictly separate from Physical Confirmation) */}
+            <div className="border-t border-slate-200 pt-4 space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-bold uppercase tracking-wider text-slate-600">
+                  Recent Epson L8050 PVC Print Queue (Spooler vs Physical Confirmation)
+                </h3>
+                <span className="text-[11px] text-slate-500">
+                  Spooler delivery is tracked separately from Admin physical confirmation
+                </span>
+              </div>
+
+              {(dashboard?.pvc_print_jobs || []).length === 0 ? (
+                <p className="text-xs text-slate-500 bg-slate-50 border border-slate-200 rounded-lg px-4 py-3">
+                  No Epson L8050 PVC print jobs dispatched yet. Run a Test Print above or print a card from the PVC &amp; Auto-Crop Studio.
+                </p>
+              ) : (
+                <div className="overflow-x-auto border border-slate-200 rounded-lg">
+                  <table className="w-full text-left text-xs border-collapse">
+                    <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 font-semibold">
+                      <tr>
+                        <th className="py-2.5 px-3">Job Code &amp; Time</th>
+                        <th className="py-2.5 px-3">Doc / Side</th>
+                        <th className="py-2.5 px-3">Specs &amp; Printer</th>
+                        <th className="py-2.5 px-3">Windows Spooler Status</th>
+                        <th className="py-2.5 px-3">Physical Confirmation</th>
+                        <th className="py-2.5 px-3">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-200">
+                      {(dashboard?.pvc_print_jobs || []).slice(0, 12).map((job) => (
+                        <tr key={job.id} className="hover:bg-slate-50/70 align-top">
+                          <td className="py-2.5 px-3 font-mono whitespace-nowrap">
+                            <div className="font-bold text-royalblue">{job.job_code}</div>
+                            <div className="text-[11px] text-slate-500">
+                              {new Date(job.created_at).toLocaleString('en-IN')}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <div className="font-semibold text-slate-800">{job.doc_type}</div>
+                            <div className="text-[11px] font-mono text-saffron font-bold">{job.side}</div>
+                          </td>
+                          <td className="py-2.5 px-3 text-[11px] text-slate-600">
+                            <div className="font-medium text-slate-800">{job.assigned_printer}</div>
+                            <div className="font-mono">
+                              {job.card_width_mm}×{job.card_height_mm} mm · {job.dpi} DPI · {job.scale_percent}% · {job.print_quality}
+                            </div>
+                          </td>
+                          <td className="py-2.5 px-3">
+                            <div
+                              className={`font-semibold ${
+                                job.spooler_status === 'SPOOLER_DELIVERED'
+                                  ? 'text-emerald-700'
+                                  : job.spooler_status === 'FAILED' || job.spooler_status === 'CANCELLED'
+                                    ? 'text-red-700'
+                                    : 'text-royalblue'
+                              }`}
+                            >
+                              {formatStatusLabel(job.spooler_status)}
+                            </div>
+                            {job.spooler_message && (
+                              <div className="text-[11px] text-slate-500 max-w-xs mt-0.5">{job.spooler_message}</div>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            {job.physical_confirmed ? (
+                              <div className="text-emerald-700 font-semibold">
+                                Confirmed ({job.physical_confirmed_by || 'Admin'})
+                              </div>
+                            ) : (
+                              <div className="text-amber-700 font-medium">Awaiting Admin Check</div>
+                            )}
+                          </td>
+                          <td className="py-2.5 px-3 whitespace-nowrap">
+                            <div className="flex items-center gap-2">
+                              {!job.physical_confirmed && job.spooler_status !== 'CANCELLED' && (
+                                <button
+                                  type="button"
+                                  disabled={pvcJobActionId === job.id}
+                                  onClick={() => void handleConfirmPvcPhysical(job)}
+                                  className="px-2.5 py-1 text-[11px] font-semibold bg-emerald-600 hover:bg-emerald-700 text-white rounded cursor-pointer"
+                                >
+                                  Confirm Physical Print
+                                </button>
+                              )}
+                              {['QUEUED', 'DISPATCHED', 'FAILED'].includes(job.spooler_status) && !job.physical_confirmed && (
+                                <button
+                                  type="button"
+                                  disabled={pvcJobActionId === job.id}
+                                  onClick={() => void handleCancelPvcJob(job)}
+                                  className="text-[11px] font-medium text-red-600 hover:underline cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
             </div>
           </div>
         </div>
@@ -1198,6 +1773,57 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
 
       {receiptTarget && (
         <ReceiptModal order={receiptTarget} items={receiptTarget.items} onClose={() => setReceiptTarget(null)} />
+      )}
+
+      {/* EPSON L8050 TEST CARD PRINT PREVIEW MODAL */}
+      {testCardPreview && (
+        <div className="fixed inset-0 z-50 bg-slate-900/65 flex items-center justify-center p-4" role="dialog" aria-modal="true">
+          <div className="bg-white rounded-xl border border-slate-200 max-w-2xl w-full overflow-hidden shadow-2xl">
+            <div className="flex items-center justify-between px-5 py-3.5 bg-royalblue text-white">
+              <span className="font-semibold text-sm">
+                EPSON L8050 – PVC ID CARD Print Preview (86 × 54 mm · 300 DPI · {testCardPreview.widthPx} × {testCardPreview.heightPx} px)
+              </span>
+              <button
+                type="button"
+                onClick={closeTestCardPreview}
+                className="p-1 hover:bg-white/15 rounded cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-5 space-y-4">
+              <div className="bg-slate-100 border border-slate-200 rounded-lg p-4 flex justify-center">
+                <img
+                  src={testCardPreview.previewUrl}
+                  alt="Epson L8050 86x54mm PVC Test Card Preview"
+                  className="w-full max-w-lg rounded border border-slate-300 bg-white shadow-sm"
+                />
+              </div>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                Verify that your Epson L8050 Windows driver is set to <strong>Card 54 × 86 mm</strong>, <strong>Landscape</strong>, <strong>100% Scale (No Fit-to-Page)</strong>, and load a white inkjet-printable coated 0.76 mm PVC card in the Epson ID Card Tray.
+              </p>
+              <div className="flex flex-wrap items-center justify-end gap-2.5">
+                <a
+                  href={testCardPreview.pdfUrl}
+                  download={testCardPreview.filename}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-royalblue bg-white border border-royalblue/40 hover:bg-blue-50 rounded-lg"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Download 86×54 mm PDF (Epson Photo+)
+                </a>
+                <button
+                  type="button"
+                  disabled={pvcBusy}
+                  onClick={() => void handleDispatchTestPrint(testCardPreview.pdfBytes, testCardPreview.filename)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold text-white bg-saffron hover:bg-saffron-dark disabled:opacity-60 rounded-lg cursor-pointer"
+                >
+                  <Printer className="w-3.5 h-3.5" />
+                  Print via Local Agent
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
     </main>
   );

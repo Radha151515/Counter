@@ -5,11 +5,12 @@ import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
 import { createServer as createViteServer } from 'vite';
-import { db, getSettings, logAudit, PrintOrderItemRow, PrintOrderRow } from './server/db.ts';
+import { db, getSettings, logAudit, PrintOrderItemRow, PrintOrderRow, PvcPrintJobRow } from './server/db.ts';
 import {
   AllowedMime,
   BUSINESS_QR_DIR,
   checkUploadRateLimit,
+  deletePrivateFileIfExists,
   detectMagicBytesMime,
   hashPasswordScrypt,
   issueAdminSessionToken,
@@ -17,6 +18,7 @@ import {
   issueShortLivedAssetToken,
   PAYMENT_PROOFS_DIR,
   PRINT_DOCS_DIR,
+  PVC_EPHEMERAL_DIR,
   readPrivateFile,
   timingSafeEqualStr,
   verifyAdminSessionToken,
@@ -629,9 +631,16 @@ app.get('/api/admin/dashboard', requireAdminAuth, (req: AdminAuthedRequest, res)
         printer_name: string;
         printer_online: number;
         printer_status_text: string;
+        pvc_printer_name?: string;
+        pvc_printer_online?: number;
+        pvc_printer_status_text?: string;
+        installed_printers_json?: string;
         last_seen_at: string;
       }
     | undefined;
+  const pvcPrintJobs = db
+    .prepare('SELECT * FROM pvc_print_jobs ORDER BY id DESC LIMIT 40')
+    .all() as PvcPrintJobRow[];
   const auditLogs = db.prepare('SELECT * FROM counter_audit_logs ORDER BY id DESC LIMIT 60').all();
 
   const itemsByOrder = new Map<number, PrintOrderItemRow[]>();
@@ -677,6 +686,14 @@ app.get('/api/admin/dashboard', requireAdminAuth, (req: AdminAuthedRequest, res)
 
   const agentOnline = heartbeat ? Date.now() - new Date(heartbeat.last_seen_at).getTime() < 20000 : false;
 
+  let installedPrinters: string[] = [];
+  try {
+    const parsed = JSON.parse(heartbeat?.installed_printers_json || '[]');
+    if (Array.isArray(parsed)) installedPrinters = parsed.map((p) => String(p));
+  } catch {
+    installedPrinters = [];
+  }
+
   res.json({
     admin: { name: req.adminName },
     agent_token_configured: Boolean(process.env.PRINT_AGENT_TOKEN),
@@ -695,6 +712,10 @@ app.get('/api/admin/dashboard', requireAdminAuth, (req: AdminAuthedRequest, res)
       printer_name: heartbeat?.printer_name || settings.selected_printer_name,
       printer_online: Boolean(heartbeat?.printer_online),
       printer_status_text: heartbeat?.printer_status_text || 'Not Connected',
+      pvc_printer_name: heartbeat?.pvc_printer_name || settings.pvc_printer_name,
+      pvc_printer_online: Boolean(heartbeat?.pvc_printer_online),
+      pvc_printer_status_text: heartbeat?.pvc_printer_status_text || 'Not Connected',
+      installed_printers: installedPrinters,
       last_seen_at: heartbeat?.last_seen_at || null,
     },
     settings: {
@@ -715,6 +736,16 @@ app.get('/api/admin/dashboard', requireAdminAuth, (req: AdminAuthedRequest, res)
       business_qr_url: settings.static_qr_filename
         ? `/api/counter/business-qr?v=${encodeURIComponent(settings.updated_at)}`
         : '',
+      pvc_printer_preset: settings.pvc_printer_preset || 'EPSON_L8050_PVC',
+      pvc_printer_name: settings.pvc_printer_name || 'EPSON L8050 Series',
+      pvc_card_width_mm: Number(settings.pvc_card_width_mm || 86),
+      pvc_card_height_mm: Number(settings.pvc_card_height_mm || 54),
+      pvc_orientation: 'LANDSCAPE',
+      pvc_print_quality: settings.pvc_print_quality || 'HIGH',
+      pvc_default_side_mode: settings.pvc_default_side_mode || 'BOTH_MANUAL_DUPLEX',
+      pvc_manual_duplex_confirm: Boolean(settings.pvc_manual_duplex_confirm),
+      pvc_tray_verified: Boolean(settings.pvc_tray_verified),
+      pvc_preferred_default: Boolean(settings.pvc_preferred_default),
     },
     orders: orders.map((o) => ({
       id: o.id,
@@ -746,6 +777,32 @@ app.get('/api/admin/dashboard', requireAdminAuth, (req: AdminAuthedRequest, res)
       })),
       latest_proof: proofByOrder.get(o.id) || null,
       print_job: jobByOrder.get(o.id) || null,
+    })),
+    pvc_print_jobs: pvcPrintJobs.map((j) => ({
+      id: j.id,
+      job_code: j.job_code,
+      idempotency_key: j.idempotency_key,
+      session_group_id: j.session_group_id,
+      doc_type: j.doc_type,
+      side: j.side,
+      printer_preset: j.printer_preset,
+      assigned_printer: j.assigned_printer,
+      card_width_mm: j.card_width_mm,
+      card_height_mm: j.card_height_mm,
+      orientation: j.orientation,
+      print_quality: j.print_quality,
+      dpi: j.dpi,
+      scale_percent: j.scale_percent,
+      spooler_status: j.spooler_status,
+      spooler_job_id: j.spooler_job_id,
+      spooler_message: j.spooler_message,
+      physical_confirmed: Boolean(j.physical_confirmed),
+      physical_confirmed_at: j.physical_confirmed_at,
+      physical_confirmed_by: j.physical_confirmed_by,
+      attempts: j.attempts,
+      created_by_admin: j.created_by_admin,
+      created_at: j.created_at,
+      updated_at: j.updated_at,
     })),
     audit_logs: auditLogs,
   });
@@ -1204,6 +1261,235 @@ app.post('/api/admin/upload-business-qr', requireAdminAuth, upload.single('qr_im
 });
 
 // ============================================================================
+// EPSON L8050 PVC ID CARD SETTINGS & TWO-PASS MANUAL DUPLEX PRINT DISPATCH
+// ============================================================================
+app.post('/api/admin/pvc-settings', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const b = req.body || {};
+
+  const preset = b.pvc_printer_preset === 'STANDARD_PVC_600DPI' ? 'STANDARD_PVC_600DPI' : 'EPSON_L8050_PVC';
+  const printerName = String(b.pvc_printer_name || 'EPSON L8050 Series').trim().slice(0, 120) || 'EPSON L8050 Series';
+  const cardWidthMm = preset === 'EPSON_L8050_PVC' ? 86.0 : 85.6;
+  const cardHeightMm = 54.0;
+  const orientation = 'LANDSCAPE';
+  const quality = ['STANDARD', 'HIGH', 'BEST_PHOTO'].includes(String(b.pvc_print_quality))
+    ? String(b.pvc_print_quality)
+    : 'HIGH';
+  const sideMode = ['BOTH_MANUAL_DUPLEX', 'FRONT_ONLY', 'BACK_ONLY'].includes(String(b.pvc_default_side_mode))
+    ? String(b.pvc_default_side_mode)
+    : 'BOTH_MANUAL_DUPLEX';
+  const manualDuplexConfirm = b.pvc_manual_duplex_confirm === false ? 0 : 1;
+  const trayVerified = b.pvc_tray_verified ? 1 : 0;
+  const preferredDefault = b.pvc_preferred_default === false ? 0 : 1;
+
+  db.prepare(
+    `UPDATE counter_settings
+     SET pvc_printer_preset = ?,
+         pvc_printer_name = ?,
+         pvc_card_width_mm = ?,
+         pvc_card_height_mm = ?,
+         pvc_orientation = ?,
+         pvc_print_quality = ?,
+         pvc_default_side_mode = ?,
+         pvc_manual_duplex_confirm = ?,
+         pvc_tray_verified = ?,
+         pvc_preferred_default = ?,
+         updated_by = ?,
+         updated_at = datetime('now')
+     WHERE id = 1`,
+  ).run(
+    preset,
+    printerName,
+    cardWidthMm,
+    cardHeightMm,
+    orientation,
+    quality,
+    sideMode,
+    manualDuplexConfirm,
+    trayVerified,
+    preferredDefault,
+    adminName,
+  );
+
+  logAudit('ADMIN', adminName, 'UPDATE_EPSON_L8050_PVC_SETTINGS', null, {
+    pvc_printer_preset: preset,
+    pvc_printer_name: printerName,
+    card_mm: `${cardWidthMm}x${cardHeightMm}`,
+    pvc_print_quality: quality,
+    pvc_tray_verified: Boolean(trayVerified),
+  });
+
+  res.json({ ok: true });
+});
+
+app.get('/api/admin/pvc-print/jobs', requireAdminAuth, (_req, res) => {
+  const rows = db.prepare('SELECT * FROM pvc_print_jobs ORDER BY id DESC LIMIT 40').all() as PvcPrintJobRow[];
+  res.json({
+    jobs: rows.map((j) => ({
+      ...j,
+      physical_confirmed: Boolean(j.physical_confirmed),
+    })),
+  });
+});
+
+app.post('/api/admin/pvc-print/dispatch', requireAdminAuth, upload.single('card_pdf'), (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const file = req.file;
+  if (!file) {
+    res.status(400).json({ error: 'PVC_CARD_PDF_REQUIRED' });
+    return;
+  }
+
+  try {
+    const mime = detectMagicBytesMime(file.buffer, 10 * 1024 * 1024);
+    if (mime !== 'application/pdf') {
+      res.status(400).json({ error: 'PVC_PRINT_PAYLOAD_MUST_BE_PDF' });
+      return;
+    }
+
+    const s = getSettings();
+    const b = req.body || {};
+    const side = String(b.side || '').toUpperCase();
+    if (!['FRONT', 'BACK', 'TEST'].includes(side)) {
+      res.status(400).json({ error: 'INVALID_PVC_SIDE_MUST_BE_FRONT_BACK_OR_TEST' });
+      return;
+    }
+
+    // Safety Gate: Production PVC cards require Admin to verify Epson ID Card Tray & coated PVC first
+    if (side !== 'TEST' && !s.pvc_tray_verified && String(b.tray_safety_confirmed) !== 'true') {
+      res.status(400).json({ error: 'EPSON_L8050_TRAY_AND_COATED_PVC_VERIFICATION_REQUIRED' });
+      return;
+    }
+
+    const docType = String(b.doc_type || 'AADHAAR').toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 32) || 'AADHAAR';
+    const sessionGroupId = String(b.session_group_id || crypto.randomUUID()).slice(0, 64);
+    const idempotencyKey = String(b.idempotency_key || '').trim().slice(0, 80);
+    if (!idempotencyKey) {
+      res.status(400).json({ error: 'IDEMPOTENCY_KEY_REQUIRED_TO_PREVENT_DUPLICATE_PRINT' });
+      return;
+    }
+
+    // Manual Two-Pass Duplex Guardrail: NEVER assume card was flipped automatically!
+    const isTwoPassBack = side === 'BACK' && String(b.two_pass_mode) === 'true';
+    const manualFlipConfirmed = String(b.manual_flip_confirmed) === 'true';
+    if (isTwoPassBack && !manualFlipConfirmed) {
+      res.status(400).json({ error: 'MANUAL_CARD_FLIP_CONFIRMATION_REQUIRED_BEFORE_BACK_PRINT' });
+      return;
+    }
+
+    // Prevent duplicate submission with identical idempotency key
+    const existing = db
+      .prepare('SELECT id, job_code, spooler_status FROM pvc_print_jobs WHERE idempotency_key = ?')
+      .get(idempotencyKey) as { id: number; job_code: string; spooler_status: string } | undefined;
+    if (existing) {
+      res.status(409).json({
+        error: 'DUPLICATE_PVC_PRINT_PREVENTED',
+        existing_job: existing,
+      });
+      return;
+    }
+
+    const assignedPrinter = String(b.printer_name || s.pvc_printer_name || 'EPSON L8050 Series').trim().slice(0, 120);
+    const printQuality = ['STANDARD', 'HIGH', 'BEST_PHOTO'].includes(String(b.print_quality))
+      ? String(b.print_quality)
+      : s.pvc_print_quality || 'HIGH';
+
+    const jobCode = `PVC-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const relpath = `${jobCode}_${side.toLowerCase()}.pdf`;
+    writePrivateFile(PVC_EPHEMERAL_DIR, relpath, file.buffer);
+
+    const info = db
+      .prepare(
+        `INSERT INTO pvc_print_jobs (
+          job_code, idempotency_key, session_group_id, doc_type, side,
+          printer_preset, assigned_printer, card_width_mm, card_height_mm,
+          orientation, print_quality, dpi, scale_percent,
+          ephemeral_pdf_relpath, spooler_status, created_by_admin
+        ) VALUES (?, ?, ?, ?, ?, 'EPSON_L8050_PVC', ?, 86.0, 54.0, 'LANDSCAPE', ?, 300, 100, ?, 'QUEUED', ?)`,
+      )
+      .run(jobCode, idempotencyKey, sessionGroupId, docType, side, assignedPrinter, printQuality, relpath, adminName);
+
+    const jobId = Number(info.lastInsertRowid);
+    logAudit('ADMIN', adminName, 'PVC_PRINT_QUEUED', null, {
+      pvc_job_id: jobId,
+      job_code: jobCode,
+      doc_type: docType,
+      side,
+      assigned_printer: assignedPrinter,
+      preset: 'EPSON_L8050_PVC',
+      dimensions_mm: '86x54',
+      dpi: 300,
+    });
+
+    const created = db.prepare('SELECT * FROM pvc_print_jobs WHERE id = ?').get(jobId) as PvcPrintJobRow;
+    res.status(201).json({
+      job: {
+        ...created,
+        physical_confirmed: Boolean(created.physical_confirmed),
+      },
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'PVC_PRINT_DISPATCH_FAILED' });
+  }
+});
+
+app.post('/api/admin/pvc-print/:id/confirm-physical', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const jobId = Number(req.params.id);
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const row = db.prepare('SELECT * FROM pvc_print_jobs WHERE id = ?').get(jobId) as PvcPrintJobRow | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'PVC_JOB_NOT_FOUND' });
+    return;
+  }
+
+  const nowIso = new Date().toISOString();
+  db.prepare(
+    `UPDATE pvc_print_jobs
+     SET physical_confirmed = 1,
+         physical_confirmed_at = ?,
+         physical_confirmed_by = ?,
+         updated_at = datetime('now')
+     WHERE id = ?`,
+  ).run(nowIso, adminName, jobId);
+
+  // Immediately delete ephemeral PVC print file once physically confirmed
+  deletePrivateFileIfExists(PVC_EPHEMERAL_DIR, row.ephemeral_pdf_relpath);
+
+  logAudit('ADMIN', adminName, 'PVC_PHYSICAL_PRINT_CONFIRMED', null, {
+    pvc_job_id: jobId,
+    job_code: row.job_code,
+    side: row.side,
+    spooler_status: row.spooler_status,
+  });
+
+  const updated = db.prepare('SELECT * FROM pvc_print_jobs WHERE id = ?').get(jobId) as PvcPrintJobRow;
+  res.json({ job: { ...updated, physical_confirmed: Boolean(updated.physical_confirmed) } });
+});
+
+app.post('/api/admin/pvc-print/:id/cancel', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const jobId = Number(req.params.id);
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const row = db.prepare('SELECT * FROM pvc_print_jobs WHERE id = ?').get(jobId) as PvcPrintJobRow | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'PVC_JOB_NOT_FOUND' });
+    return;
+  }
+  if (['SPOOLER_SUBMITTED', 'SPOOLER_DELIVERED'].includes(row.spooler_status)) {
+    res.status(409).json({ error: 'CANNOT_CANCEL_ALREADY_SPOOLED_PVC_JOB' });
+    return;
+  }
+
+  db.prepare(
+    `UPDATE pvc_print_jobs
+     SET spooler_status = 'CANCELLED', spooler_message = 'Cancelled by Admin', updated_at = datetime('now')
+     WHERE id = ?`,
+  ).run(jobId);
+  deletePrivateFileIfExists(PVC_EPHEMERAL_DIR, row.ephemeral_pdf_relpath);
+  logAudit('ADMIN', adminName, 'PVC_PRINT_CANCELLED', null, { pvc_job_id: jobId, job_code: row.job_code });
+  res.json({ ok: true });
+});
+
+// ============================================================================
 // WINDOWS 10 LOCAL PRINT AGENT ROUTES (Outbound Polling Only)
 // ============================================================================
 app.post('/api/agent/heartbeat', requireAgentAuth, (req, res) => {
@@ -1212,16 +1498,40 @@ app.post('/api/agent/heartbeat', requireAgentAuth, (req, res) => {
   const printerName = String(b.printer_name || 'Brother DCP-B7640DWB').slice(0, 120);
   const printerOnline = b.printer_online ? 1 : 0;
   const statusText = String(b.printer_status_text || 'Unknown').slice(0, 160);
+  const pvcPrinterName = String(b.pvc_printer_name || 'EPSON L8050 Series').slice(0, 120);
+  const pvcPrinterOnline = b.pvc_printer_online ? 1 : 0;
+  const pvcStatusText = String(b.pvc_printer_status_text || 'Not Configured').slice(0, 160);
+  const installedPrinters = Array.isArray(b.installed_printers)
+    ? JSON.stringify(b.installed_printers.slice(0, 40).map((p: unknown) => String(p).slice(0, 120)))
+    : '[]';
 
   db.prepare(
-    `INSERT INTO agent_heartbeats (agent_id, printer_name, printer_online, printer_status_text, last_seen_at)
-     VALUES (?, ?, ?, ?, ?)
+    `INSERT INTO agent_heartbeats (
+       agent_id, printer_name, printer_online, printer_status_text,
+       pvc_printer_name, pvc_printer_online, pvc_printer_status_text,
+       installed_printers_json, last_seen_at
+     )
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(agent_id) DO UPDATE SET
        printer_name = excluded.printer_name,
        printer_online = excluded.printer_online,
        printer_status_text = excluded.printer_status_text,
+       pvc_printer_name = excluded.pvc_printer_name,
+       pvc_printer_online = excluded.pvc_printer_online,
+       pvc_printer_status_text = excluded.pvc_printer_status_text,
+       installed_printers_json = excluded.installed_printers_json,
        last_seen_at = excluded.last_seen_at`,
-  ).run(agentId, printerName, printerOnline, statusText, new Date().toISOString());
+  ).run(
+    agentId,
+    printerName,
+    printerOnline,
+    statusText,
+    pvcPrinterName,
+    pvcPrinterOnline,
+    pvcStatusText,
+    installedPrinters,
+    new Date().toISOString(),
+  );
 
   res.json({ ok: true });
 });
@@ -1360,6 +1670,142 @@ app.post('/api/agent/jobs/report-status', requireAgentAuth, (req, res) => {
   });
 
   tx.immediate();
+  res.json({ ok: true });
+});
+
+// ============================================================================
+// WINDOWS LOCAL PRINT AGENT — EPSON L8050 PVC ID CARD QUEUE ROUTES
+// ============================================================================
+app.post('/api/agent/pvc-jobs/claim-next', requireAgentAuth, (req, res) => {
+  const agentId = String(req.body?.agent_id || 'counter-win10-1').slice(0, 80);
+
+  const claimTx = db.transaction(() => {
+    const row = db
+      .prepare(
+        `SELECT * FROM pvc_print_jobs
+         WHERE spooler_status = 'QUEUED'
+         ORDER BY created_at ASC
+         LIMIT 1`,
+      )
+      .get() as PvcPrintJobRow | undefined;
+
+    if (!row) return null;
+
+    db.prepare(
+      `UPDATE pvc_print_jobs
+       SET spooler_status = 'DISPATCHED', attempts = attempts + 1, updated_at = datetime('now')
+       WHERE id = ?`,
+    ).run(row.id);
+
+    logAudit('AGENT', agentId, 'PVC_JOB_CLAIMED', null, {
+      pvc_job_id: row.id,
+      job_code: row.job_code,
+      side: row.side,
+      assigned_printer: row.assigned_printer,
+    });
+    return row;
+  });
+
+  const job = claimTx.immediate();
+  if (!job) {
+    res.json({ job: null });
+    return;
+  }
+
+  const downloadToken = issueShortLivedAssetToken({
+    kind: 'AGENT_PVC_PDF',
+    orderId: job.id,
+    actor: agentId,
+  });
+
+  const proto = req.headers['x-forwarded-proto'] || req.protocol;
+  const host = req.headers['x-forwarded-host'] || req.get('host');
+  const pvcPdfDownloadUrl = `${proto}://${host}/api/agent/pvc-download?token=${encodeURIComponent(downloadToken)}`;
+
+  res.json({
+    job: {
+      pvc_job_id: job.id,
+      job_code: job.job_code,
+      doc_type: job.doc_type,
+      side: job.side,
+      printer_preset: job.printer_preset,
+      assigned_printer: job.assigned_printer,
+      card_width_mm: job.card_width_mm,
+      card_height_mm: job.card_height_mm,
+      orientation: job.orientation,
+      print_quality: job.print_quality,
+      dpi: job.dpi,
+      scale_percent: job.scale_percent,
+      media_type: 'EPSON_PVC_ID_CARD_TRAY',
+      allow_a4_fallback: false,
+      pdf_download_url: pvcPdfDownloadUrl,
+    },
+  });
+});
+
+app.get('/api/agent/pvc-download', (req, res) => {
+  const token = String(req.query.token || '');
+  try {
+    const payload = verifyShortLivedAssetToken(token);
+    if (payload.kind !== 'AGENT_PVC_PDF') {
+      res.status(403).json({ error: 'INVALID_AGENT_PVC_TOKEN' });
+      return;
+    }
+    const row = db
+      .prepare('SELECT ephemeral_pdf_relpath FROM pvc_print_jobs WHERE id = ?')
+      .get(payload.orderId) as { ephemeral_pdf_relpath: string } | undefined;
+    if (!row) {
+      res.status(404).json({ error: 'PVC_JOB_NOT_FOUND' });
+      return;
+    }
+    const bytes = readPrivateFile(PVC_EPHEMERAL_DIR, row.ephemeral_pdf_relpath);
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(bytes);
+  } catch (err) {
+    res.status(403).json({ error: err instanceof Error ? err.message : 'UNAUTHORIZED_PVC_DOWNLOAD' });
+  }
+});
+
+app.post('/api/agent/pvc-jobs/report-status', requireAgentAuth, (req, res) => {
+  const b = req.body || {};
+  const pvcJobId = Number(b.pvc_job_id);
+  const status = String(b.spooler_status || '').toUpperCase();
+  const message = String(b.spooler_message || '').slice(0, 500);
+  const spoolerJobId = b.spooler_job_id ? String(b.spooler_job_id).slice(0, 64) : null;
+  const agentId = String(b.agent_id || 'counter-win10-1').slice(0, 80);
+
+  if (!pvcJobId || !['PRINTING', 'SPOOLER_SUBMITTED', 'SPOOLER_DELIVERED', 'FAILED'].includes(status)) {
+    res.status(400).json({ error: 'INVALID_PVC_AGENT_STATUS_PAYLOAD' });
+    return;
+  }
+
+  const row = db.prepare('SELECT * FROM pvc_print_jobs WHERE id = ?').get(pvcJobId) as PvcPrintJobRow | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'PVC_JOB_NOT_FOUND' });
+    return;
+  }
+
+  // IMPORTANT: Spooler status is recorded strictly separately from Admin physical confirmation!
+  db.prepare(
+    `UPDATE pvc_print_jobs
+     SET spooler_status = ?, spooler_job_id = ?, spooler_message = ?, updated_at = datetime('now')
+     WHERE id = ?`,
+  ).run(status, spoolerJobId, message, pvcJobId);
+
+  // Immediately wipe ephemeral PVC PDF after spooler handoff or failure so Aadhaar/PAN files are never retained
+  if (status === 'SPOOLER_DELIVERED' || status === 'FAILED') {
+    deletePrivateFileIfExists(PVC_EPHEMERAL_DIR, row.ephemeral_pdf_relpath);
+  }
+
+  logAudit('AGENT', agentId, `PVC_${status}`, null, {
+    pvc_job_id: pvcJobId,
+    job_code: row.job_code,
+    side: row.side,
+    spooler_job_id: spoolerJobId,
+    spooler_message: message,
+  });
+
   res.json({ ok: true });
 });
 

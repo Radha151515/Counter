@@ -68,6 +68,46 @@ export interface AdminOrderRecord extends CustomerOrderSummary {
   } | null;
 }
 
+export interface PvcPrintJobRecord {
+  id: number;
+  job_code: string;
+  idempotency_key: string;
+  session_group_id: string;
+  doc_type: string;
+  side: 'FRONT' | 'BACK' | 'TEST';
+  printer_preset: string;
+  assigned_printer: string;
+  card_width_mm: number;
+  card_height_mm: number;
+  orientation: 'LANDSCAPE';
+  print_quality: 'STANDARD' | 'HIGH' | 'BEST_PHOTO';
+  dpi: number;
+  scale_percent: number;
+  spooler_status: 'QUEUED' | 'DISPATCHED' | 'PRINTING' | 'SPOOLER_SUBMITTED' | 'SPOOLER_DELIVERED' | 'FAILED' | 'CANCELLED';
+  spooler_job_id: string | null;
+  spooler_message: string | null;
+  physical_confirmed: boolean;
+  physical_confirmed_at: string | null;
+  physical_confirmed_by: string | null;
+  attempts: number;
+  created_by_admin: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface PvcPrinterSettings {
+  pvc_printer_preset: string;
+  pvc_printer_name: string;
+  pvc_card_width_mm: number;
+  pvc_card_height_mm: number;
+  pvc_orientation: 'LANDSCAPE';
+  pvc_print_quality: 'STANDARD' | 'HIGH' | 'BEST_PHOTO';
+  pvc_default_side_mode: 'BOTH_MANUAL_DUPLEX' | 'FRONT_ONLY' | 'BACK_ONLY';
+  pvc_manual_duplex_confirm: boolean;
+  pvc_tray_verified: boolean;
+  pvc_preferred_default: boolean;
+}
+
 export interface AdminDashboardData {
   admin: { name: string };
   agent_token_configured: boolean;
@@ -86,6 +126,10 @@ export interface AdminDashboardData {
     printer_name: string;
     printer_online: boolean;
     printer_status_text: string;
+    pvc_printer_name: string;
+    pvc_printer_online: boolean;
+    pvc_printer_status_text: string;
+    installed_printers: string[];
     last_seen_at: string | null;
   };
   settings: {
@@ -104,8 +148,9 @@ export interface AdminDashboardData {
     document_retention_hours: number;
     has_business_qr: boolean;
     business_qr_url: string;
-  };
+  } & PvcPrinterSettings;
   orders: AdminOrderRecord[];
+  pvc_print_jobs: PvcPrintJobRecord[];
   audit_logs: Array<{
     id: number;
     actor_type: string;

@@ -12,8 +12,9 @@ const STORAGE_ROOT = path.resolve(process.env.AVIRAJ_STORAGE_DIR || './private_s
 export const PRINT_DOCS_DIR = path.join(STORAGE_ROOT, 'print_docs');
 export const PAYMENT_PROOFS_DIR = path.join(STORAGE_ROOT, 'payment_proofs');
 export const BUSINESS_QR_DIR = path.join(STORAGE_ROOT, 'business_qr');
+export const PVC_EPHEMERAL_DIR = path.join(STORAGE_ROOT, 'pvc_ephemeral');
 
-for (const dir of [PRINT_DOCS_DIR, PAYMENT_PROOFS_DIR, BUSINESS_QR_DIR]) {
+for (const dir of [PRINT_DOCS_DIR, PAYMENT_PROOFS_DIR, BUSINESS_QR_DIR, PVC_EPHEMERAL_DIR]) {
   fs.mkdirSync(dir, { recursive: true });
 }
 
@@ -63,6 +64,17 @@ export function readPrivateFile(baseDir: string, relativePath: string): Buffer {
     throw new Error('PRIVATE_FILE_NOT_FOUND');
   }
   return fs.readFileSync(fullPath);
+}
+
+export function deletePrivateFileIfExists(baseDir: string, relativePath: string): void {
+  try {
+    const fullPath = resolveSafePrivatePath(baseDir, relativePath);
+    if (fs.existsSync(fullPath)) {
+      fs.unlinkSync(fullPath);
+    }
+  } catch {
+    // ignore cleanup failures
+  }
 }
 
 export function detectMagicBytesMime(bytes: Uint8Array, maxBytes: number): AllowedMime {
@@ -150,7 +162,7 @@ export function verifyCustomerOrderToken(token: string, expectedOrderCode: strin
 }
 
 export function issueShortLivedAssetToken(params: {
-  kind: 'SCREENSHOT' | 'PRINT_PDF' | 'AGENT_PDF';
+  kind: 'SCREENSHOT' | 'PRINT_PDF' | 'AGENT_PDF' | 'AGENT_PVC_PDF';
   orderId: number;
   actor: string;
 }): string {
@@ -164,13 +176,13 @@ export function issueShortLivedAssetToken(params: {
 }
 
 export function verifyShortLivedAssetToken(token: string): {
-  kind: 'SCREENSHOT' | 'PRINT_PDF' | 'AGENT_PDF';
+  kind: 'SCREENSHOT' | 'PRINT_PDF' | 'AGENT_PDF' | 'AGENT_PVC_PDF';
   orderId: number;
   actor: string;
 } {
   const data = verifySignedPayload<{
     typ: string;
-    kind: 'SCREENSHOT' | 'PRINT_PDF' | 'AGENT_PDF';
+    kind: 'SCREENSHOT' | 'PRINT_PDF' | 'AGENT_PDF' | 'AGENT_PVC_PDF';
     orderId: number;
     actor: string;
   }>(token);
