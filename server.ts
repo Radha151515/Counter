@@ -14,6 +14,7 @@ import {
   getAccountingRates,
   getImportantDocumentSettings,
   getSettings,
+  IdCardRecordRow,
   ImportantDocumentRow,
   ImportantDocumentVersionRow,
   InstalledPrinterDetail,
@@ -67,6 +68,7 @@ import {
   detectMagicBytesMime,
   DIRECT_JOBS_DIR,
   hashPasswordScrypt,
+  ID_CARD_ASSETS_DIR,
   issueAdminSessionToken,
   issueCustomerOrderToken,
   issueShortLivedAssetToken,
@@ -75,6 +77,7 @@ import {
   PRINT_DOCS_DIR,
   PVC_EPHEMERAL_DIR,
   readPrivateFile,
+  sha256Hex,
   timingSafeEqualStr,
   verifyAdminSessionToken,
   verifyCustomerOrderToken,
@@ -251,6 +254,7 @@ app.get('/api/counter/settings', (req, res) => {
     has_business_qr: Boolean(s.static_qr_filename),
     business_qr_url: s.static_qr_filename ? `/api/counter/business-qr?v=${encodeURIComponent(s.updated_at)}` : '',
     public_counter_url: effectiveCounterUrl,
+    id_card_customer_enabled: Boolean(s.id_card_customer_enabled),
   });
 });
 
@@ -1004,6 +1008,7 @@ app.get('/api/admin/dashboard', requireAdminAuth, (req: AdminAuthedRequest, res)
       pvc_manual_duplex_confirm: Boolean(settings.pvc_manual_duplex_confirm),
       pvc_tray_verified: Boolean(settings.pvc_tray_verified),
       pvc_preferred_default: Boolean(settings.pvc_preferred_default),
+      id_card_customer_enabled: Boolean(settings.id_card_customer_enabled),
     },
     orders: orders.map((o) => ({
       id: o.id,
@@ -1684,7 +1689,7 @@ app.get('/api/admin/pvc-print/jobs', requireAdminAuth, (_req, res) => {
   });
 });
 
-app.post('/api/admin/pvc-print/dispatch', requireAdminAuth, upload.single('card_pdf'), (req: AdminAuthedRequest, res) => {
+app.post('/api/admin/pvc-print/dispatch', requireAdminAuth, upload.single('card_pdf'), async (req: AdminAuthedRequest, res) => {
   const adminName = req.adminName || 'AVIRAJ Admin';
   const file = req.file;
   if (!file) {
@@ -1714,6 +1719,25 @@ app.post('/api/admin/pvc-print/dispatch', requireAdminAuth, upload.single('card_
     }
 
     const docType = String(b.doc_type || 'AADHAAR').toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 32) || 'AADHAAR';
+
+    // Strict CR80 guard for Farmer ID PVC jobs — block accidental A4 or Letter fallback
+    if (docType.startsWith('FARMER_ID')) {
+      const checkPdf = await PDFDocument.load(file.buffer, { ignoreEncryption: false });
+      if (checkPdf.getPageCount() < 1) {
+        res.status(400).json({ error: 'EMPTY_PVC_PDF_NOT_ALLOWED' });
+        return;
+      }
+      const { width: pw, height: ph } = checkPdf.getPage(0).getSize();
+      const isCr80Land = Math.abs(pw - 243.78) <= 8 && Math.abs(ph - 153.07) <= 8;
+      const isCr80Port = Math.abs(pw - 153.07) <= 8 && Math.abs(ph - 243.78) <= 8;
+      if (!isCr80Land && !isCr80Port) {
+        res.status(400).json({
+          error: `STRICT_CR80_PVC_REQUIRED: Received ${Math.round(pw)}x${Math.round(ph)} pt instead of CR80 (244x153 pt). A4/Letter fallback is blocked for PVC jobs.`,
+        });
+        return;
+      }
+    }
+
     const sessionGroupId = String(b.session_group_id || crypto.randomUUID()).slice(0, 64);
     const idempotencyKey = String(b.idempotency_key || '').trim().slice(0, 80);
     if (!idempotencyKey) {
@@ -3731,6 +3755,337 @@ app.post('/api/agent/spooler-jobs', requireAgentAuth, (req, res) => {
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'SPOOLER_JOB_INGESTION_FAILED' });
   }
+});
+
+// ============================================================================
+// UNIVERSAL ID CARD GENERATOR STUDIO — PRIVATE STORAGE & ACCESS CONTROL
+// ============================================================================
+const ALLOWED_ID_CARD_CATEGORIES = new Set([
+  'CSC_VLE',
+  'SBI_BC',
+  'SCHOOL_STUDENT',
+  'SCHOOL_STAFF',
+  'COACHING_STUDENT',
+  'COACHING_FACULTY',
+  'GOVT_EMPLOYEE',
+  'FARMER_ID',
+  'BUSINESS_EMPLOYEE',
+  'CUSTOM',
+]);
+const RESTRICTED_ID_CARD_CATEGORIES = new Set([
+  'CSC_VLE',
+  'SBI_BC',
+  'GOVT_EMPLOYEE',
+  'FARMER_ID',
+]);
+
+function maskCardNumber(raw: string): string {
+  const clean = raw.trim().replace(/\s+/g, '');
+  if (!clean) return '';
+  if (clean.length <= 4) return '••••';
+  return `${'•'.repeat(Math.min(8, clean.length - 4))}${clean.slice(-4)}`;
+}
+
+function getBearerAdminSession(req: Request): { name: string } | null {
+  const authHeader = String(req.headers.authorization || '');
+  if (!authHeader.startsWith('Bearer ')) return null;
+  const token = authHeader.slice(7).trim();
+  const payload = verifyAdminSessionToken(token);
+  if (!payload || payload.role !== 'ADMIN') return null;
+  return { name: payload.name || 'AVIRAJ Admin' };
+}
+
+function formatIdCardPublicRecord(r: IdCardRecordRow) {
+  return {
+    id: r.id,
+    card_code: r.card_code,
+    owner_type: r.owner_type,
+    category: r.category,
+    orientation: r.orientation,
+    is_sample: Boolean(r.is_sample),
+    auth_attested: Boolean(r.auth_attested),
+    holder_label: r.holder_label,
+    organization_label: r.organization_label,
+    card_number_masked: r.card_number_masked,
+    has_front_jpg: Boolean(r.front_jpg_relpath),
+    has_back_jpg: Boolean(r.back_jpg_relpath),
+    has_pdf: Boolean(r.pdf_relpath),
+    created_at: r.created_at,
+  };
+}
+
+app.post('/api/admin/id-card-settings', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const enabled = Boolean(req.body?.id_card_customer_enabled) ? 1 : 0;
+  db.prepare(
+    `UPDATE counter_settings
+     SET id_card_customer_enabled = ?,
+         updated_by = ?,
+         updated_at = datetime('now')
+     WHERE id = 1`,
+  ).run(enabled, adminName);
+
+  logAudit('ADMIN', adminName, 'ID_CARD_CUSTOMER_ACCESS_UPDATED', null, {
+    id_card_customer_enabled: Boolean(enabled),
+  });
+
+  res.json({ ok: true, id_card_customer_enabled: Boolean(enabled) });
+});
+
+app.post(
+  '/api/id-cards/save',
+  upload.fields([
+    { name: 'front_jpg', maxCount: 1 },
+    { name: 'back_jpg', maxCount: 1 },
+    { name: 'card_pdf', maxCount: 1 },
+  ]),
+  (req, res) => {
+    const adminSession = getBearerAdminSession(req);
+    const s = getSettings();
+
+    if (!adminSession) {
+      const clientIp = req.ip || 'unknown';
+      if (!checkUploadRateLimit(clientIp)) {
+        res.status(429).json({ error: 'TOO_MANY_REQUESTS_PLEASE_WAIT' });
+        return;
+      }
+      if (!s.id_card_customer_enabled) {
+        res.status(403).json({ error: 'ID_CARD_CUSTOMER_MENU_DISABLED_BY_ADMIN' });
+        return;
+      }
+    }
+
+    const files = (req.files || {}) as Record<string, Express.Multer.File[]>;
+    const frontFile = files.front_jpg?.[0];
+    const backFile = files.back_jpg?.[0];
+    const pdfFile = files.card_pdf?.[0];
+
+    if (!frontFile && !backFile && !pdfFile) {
+      res.status(400).json({ error: 'NO_ID_CARD_FILES_SUPPLIED' });
+      return;
+    }
+
+    try {
+      const b = req.body || {};
+      const category = String(b.category || 'CUSTOM').trim().toUpperCase();
+      if (!ALLOWED_ID_CARD_CATEGORIES.has(category)) {
+        res.status(400).json({ error: 'INVALID_ID_CARD_CATEGORY' });
+        return;
+      }
+
+      const orientation = String(b.orientation || 'LANDSCAPE').trim().toUpperCase() === 'PORTRAIT'
+        ? 'PORTRAIT'
+        : 'LANDSCAPE';
+      const isSample = String(b.is_sample ?? 'true').toLowerCase() !== 'false';
+      const authAttested = String(b.auth_attested ?? 'false').toLowerCase() === 'true';
+
+      if (RESTRICTED_ID_CARD_CATEGORIES.has(category) && !isSample && !authAttested) {
+        res.status(400).json({ error: 'AUTHORIZATION_ATTESTATION_REQUIRED_FOR_RESTRICTED_TEMPLATE' });
+        return;
+      }
+
+      // Strict magic-byte signature validation for every uploaded binary
+      if (frontFile) {
+        const mime = detectMagicBytesMime(frontFile.buffer, 10 * 1024 * 1024);
+        if (mime !== 'image/jpeg') {
+          res.status(400).json({ error: 'FRONT_FILE_MUST_BE_VALID_JPEG' });
+          return;
+        }
+      }
+      if (backFile) {
+        const mime = detectMagicBytesMime(backFile.buffer, 10 * 1024 * 1024);
+        if (mime !== 'image/jpeg') {
+          res.status(400).json({ error: 'BACK_FILE_MUST_BE_VALID_JPEG' });
+          return;
+        }
+      }
+      if (pdfFile) {
+        const mime = detectMagicBytesMime(pdfFile.buffer, 20 * 1024 * 1024);
+        if (mime !== 'application/pdf') {
+          res.status(400).json({ error: 'CARD_PDF_MUST_BE_VALID_PDF' });
+          return;
+        }
+      }
+
+      const cardCode = `IDC-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+      let customerToken = '';
+      let ownerTokenHash: string | null = null;
+      let ownerType: 'ADMIN' | 'CUSTOMER' = 'ADMIN';
+      let createdBy = adminSession?.name || 'AVIRAJ Admin';
+
+      if (!adminSession) {
+        ownerType = 'CUSTOMER';
+        createdBy = 'CUSTOMER';
+        const existingToken = String(req.headers['x-idcard-token'] || '').trim();
+        customerToken = existingToken.length >= 24 && existingToken.length <= 128
+          ? existingToken
+          : crypto.randomBytes(24).toString('hex');
+        ownerTokenHash = sha256Hex(customerToken);
+      }
+
+      const frontRel = frontFile ? `${cardCode}/front.jpg` : null;
+      const backRel = backFile ? `${cardCode}/back.jpg` : null;
+      const pdfRel = pdfFile ? `${cardCode}/card.pdf` : null;
+
+      if (frontFile && frontRel) writePrivateFile(ID_CARD_ASSETS_DIR, frontRel, frontFile.buffer);
+      if (backFile && backRel) writePrivateFile(ID_CARD_ASSETS_DIR, backRel, backFile.buffer);
+      if (pdfFile && pdfRel) writePrivateFile(ID_CARD_ASSETS_DIR, pdfRel, pdfFile.buffer);
+
+      const holderLabel = String(b.holder_label || '').trim().slice(0, 80);
+      const orgLabel = String(b.organization_label || '').trim().slice(0, 100);
+      const cardNumberMasked = maskCardNumber(String(b.card_number || ''));
+
+      const info = db
+        .prepare(
+          `INSERT INTO id_card_records (
+            card_code, owner_type, owner_token_hash, category, orientation,
+            is_sample, auth_attested, holder_label, organization_label, card_number_masked,
+            front_jpg_relpath, back_jpg_relpath, pdf_relpath, created_by
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          cardCode,
+          ownerType,
+          ownerTokenHash,
+          category,
+          orientation,
+          isSample ? 1 : 0,
+          authAttested ? 1 : 0,
+          holderLabel,
+          orgLabel,
+          cardNumberMasked,
+          frontRel,
+          backRel,
+          pdfRel,
+          createdBy,
+        );
+
+      const saved = db
+        .prepare('SELECT * FROM id_card_records WHERE id = ?')
+        .get(Number(info.lastInsertRowid)) as IdCardRecordRow;
+
+      logAudit(ownerType, createdBy, 'ID_CARD_SAVED_PRIVATELY', null, {
+        card_code: cardCode,
+        category,
+        orientation,
+        is_sample: isSample,
+        auth_attested: authAttested,
+      });
+
+      res.status(201).json({
+        record: formatIdCardPublicRecord(saved),
+        customer_token: ownerType === 'CUSTOMER' ? customerToken : undefined,
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'ID_CARD_SAVE_FAILED' });
+    }
+  },
+);
+
+app.get('/api/id-cards/mine', (req, res) => {
+  const token = String(req.headers['x-idcard-token'] || '').trim();
+  if (token.length < 24) {
+    res.status(401).json({ error: 'ID_CARD_SESSION_TOKEN_REQUIRED' });
+    return;
+  }
+  const hash = sha256Hex(token);
+  const rows = db
+    .prepare(
+      `SELECT * FROM id_card_records
+       WHERE owner_type = 'CUSTOMER' AND owner_token_hash = ?
+       ORDER BY id DESC LIMIT 50`,
+    )
+    .all(hash) as IdCardRecordRow[];
+  res.json({ records: rows.map(formatIdCardPublicRecord) });
+});
+
+app.get('/api/id-cards/:cardCode/file/:kind', (req, res) => {
+  const cardCode = String(req.params.cardCode || '').trim();
+  const kind = String(req.params.kind || '').trim().toLowerCase();
+  if (!/^IDC-\d{8}-[A-F0-9]{8}$/.test(cardCode) || !['front', 'back', 'pdf'].includes(kind)) {
+    res.status(400).json({ error: 'INVALID_ID_CARD_FILE_REQUEST' });
+    return;
+  }
+
+  const row = db
+    .prepare('SELECT * FROM id_card_records WHERE card_code = ?')
+    .get(cardCode) as IdCardRecordRow | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'ID_CARD_NOT_FOUND' });
+    return;
+  }
+
+  const adminSession = getBearerAdminSession(req);
+  if (!adminSession) {
+    const token = String(req.headers['x-idcard-token'] || '').trim();
+    if (!token || row.owner_type !== 'CUSTOMER' || !row.owner_token_hash) {
+      res.status(403).json({ error: 'ID_CARD_ACCESS_DENIED' });
+      return;
+    }
+    const providedHash = sha256Hex(token);
+    if (!timingSafeEqualStr(providedHash, row.owner_token_hash)) {
+      res.status(403).json({ error: 'ID_CARD_ACCESS_DENIED' });
+      return;
+    }
+  }
+
+  const relpath = kind === 'front' ? row.front_jpg_relpath : kind === 'back' ? row.back_jpg_relpath : row.pdf_relpath;
+  if (!relpath) {
+    res.status(404).json({ error: 'REQUESTED_FILE_NOT_STORED' });
+    return;
+  }
+
+  try {
+    const buf = readPrivateFile(ID_CARD_ASSETS_DIR, relpath);
+    const mime = kind === 'pdf' ? 'application/pdf' : 'image/jpeg';
+    const ext = kind === 'pdf' ? 'pdf' : 'jpg';
+    res.setHeader('Content-Type', mime);
+    res.setHeader('Content-Disposition', `attachment; filename="${cardCode}_${kind}.${ext}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.send(buf);
+  } catch {
+    res.status(404).json({ error: 'ID_CARD_FILE_MISSING' });
+  }
+});
+
+app.get('/api/admin/id-cards', requireAdminAuth, (_req: AdminAuthedRequest, res) => {
+  const rows = db
+    .prepare('SELECT * FROM id_card_records ORDER BY id DESC LIMIT 100')
+    .all() as IdCardRecordRow[];
+  const s = getSettings();
+  res.json({
+    id_card_customer_enabled: Boolean(s.id_card_customer_enabled),
+    records: rows.map(formatIdCardPublicRecord),
+  });
+});
+
+app.delete('/api/admin/id-cards/:id', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'INVALID_ID_CARD_ID' });
+    return;
+  }
+  const row = db
+    .prepare('SELECT * FROM id_card_records WHERE id = ?')
+    .get(id) as IdCardRecordRow | undefined;
+  if (!row) {
+    res.status(404).json({ error: 'ID_CARD_NOT_FOUND' });
+    return;
+  }
+
+  for (const rel of [row.front_jpg_relpath, row.back_jpg_relpath, row.pdf_relpath]) {
+    if (rel) deletePrivateFileIfExists(ID_CARD_ASSETS_DIR, rel);
+  }
+  const folder = path.resolve(ID_CARD_ASSETS_DIR, row.card_code);
+  if (folder.startsWith(path.resolve(ID_CARD_ASSETS_DIR) + path.sep) && fs.existsSync(folder)) {
+    try { fs.rmSync(folder, { recursive: true, force: true }); } catch {}
+  }
+
+  db.prepare('DELETE FROM id_card_records WHERE id = ?').run(id);
+  logAudit('ADMIN', adminName, 'ID_CARD_DELETED', null, { card_code: row.card_code });
+  res.json({ ok: true, deleted_card_code: row.card_code });
 });
 
 // ============================================================================

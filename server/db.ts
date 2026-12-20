@@ -72,6 +72,33 @@ ensureColumn('agent_heartbeats', 'spooler_monitor_active', 'INTEGER NOT NULL DEF
 ensureColumn('agent_heartbeats', 'running_as_service', 'INTEGER NOT NULL DEFAULT 0');
 ensureColumn('agent_heartbeats', 'event_log_monitor_active', 'INTEGER NOT NULL DEFAULT 0');
 
+// Additive column on counter_settings: Admin authorization toggle for customer-facing Universal ID Card Maker
+ensureColumn('counter_settings', 'id_card_customer_enabled', 'INTEGER NOT NULL DEFAULT 0');
+
+// Isolated private records table for Universal ID Card Generator Studio outputs
+db.exec(`
+  CREATE TABLE IF NOT EXISTS id_card_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    card_code TEXT NOT NULL UNIQUE,
+    owner_type TEXT NOT NULL CHECK (owner_type IN ('ADMIN', 'CUSTOMER')),
+    owner_token_hash TEXT,
+    category TEXT NOT NULL,
+    orientation TEXT NOT NULL CHECK (orientation IN ('LANDSCAPE', 'PORTRAIT')),
+    is_sample INTEGER NOT NULL DEFAULT 1,
+    auth_attested INTEGER NOT NULL DEFAULT 0,
+    holder_label TEXT NOT NULL DEFAULT '',
+    organization_label TEXT NOT NULL DEFAULT '',
+    card_number_masked TEXT NOT NULL DEFAULT '',
+    front_jpg_relpath TEXT,
+    back_jpg_relpath TEXT,
+    pdf_relpath TEXT,
+    created_by TEXT NOT NULL DEFAULT 'CUSTOMER',
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+  );
+  CREATE INDEX IF NOT EXISTS idx_id_card_records_owner_hash ON id_card_records(owner_token_hash);
+  CREATE INDEX IF NOT EXISTS idx_id_card_records_created ON id_card_records(created_at DESC);
+`);
+
 export interface InstalledPrinterDetail {
   name: string;
   online: boolean;
@@ -115,8 +142,28 @@ export interface CounterSettingsRow {
   brother_print_quality: 'DRAFT_BW' | 'STANDARD_BW' | 'HIGH_BW';
   epson_passport_paper_size: string;
   epson_passport_quality: 'STANDARD' | 'HIGH' | 'BEST_PHOTO';
+  id_card_customer_enabled: number;
   updated_by: string | null;
   updated_at: string;
+}
+
+export interface IdCardRecordRow {
+  id: number;
+  card_code: string;
+  owner_type: 'ADMIN' | 'CUSTOMER';
+  owner_token_hash: string | null;
+  category: string;
+  orientation: 'LANDSCAPE' | 'PORTRAIT';
+  is_sample: number;
+  auth_attested: number;
+  holder_label: string;
+  organization_label: string;
+  card_number_masked: string;
+  front_jpg_relpath: string | null;
+  back_jpg_relpath: string | null;
+  pdf_relpath: string | null;
+  created_by: string;
+  created_at: string;
 }
 
 export interface PrintOrderRow {

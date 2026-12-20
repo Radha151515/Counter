@@ -16,6 +16,7 @@ export const PVC_EPHEMERAL_DIR = path.join(STORAGE_ROOT, 'pvc_ephemeral');
 export const DIRECT_JOBS_DIR = path.join(STORAGE_ROOT, 'direct_jobs');
 export const LIBRARY_DOCS_DIR = path.join(STORAGE_ROOT, 'important_library');
 export const LIBRARY_BACKUPS_DIR = path.join(STORAGE_ROOT, 'library_backups');
+export const ID_CARD_ASSETS_DIR = path.join(STORAGE_ROOT, 'id_cards');
 
 for (const dir of [
   PRINT_DOCS_DIR,
@@ -25,6 +26,7 @@ for (const dir of [
   DIRECT_JOBS_DIR,
   LIBRARY_DOCS_DIR,
   LIBRARY_BACKUPS_DIR,
+  ID_CARD_ASSETS_DIR,
 ]) {
   fs.mkdirSync(dir, { recursive: true });
 }

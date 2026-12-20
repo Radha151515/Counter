@@ -12,6 +12,24 @@ export interface PublicSettings {
   has_business_qr: boolean;
   business_qr_url: string;
   public_counter_url: string;
+  id_card_customer_enabled?: boolean;
+}
+
+export interface IdCardSavedRecord {
+  id: number;
+  card_code: string;
+  owner_type: 'ADMIN' | 'CUSTOMER';
+  category: string;
+  orientation: 'LANDSCAPE' | 'PORTRAIT';
+  is_sample: boolean;
+  auth_attested: boolean;
+  holder_label: string;
+  organization_label: string;
+  card_number_masked: string;
+  has_front_jpg: boolean;
+  has_back_jpg: boolean;
+  has_pdf: boolean;
+  created_at: string;
 }
 
 export interface InstalledPrinterDetail {
@@ -218,6 +236,7 @@ export interface AdminDashboardData {
     brother_print_quality: 'DRAFT_BW' | 'STANDARD_BW' | 'HIGH_BW';
     epson_passport_paper_size: string;
     epson_passport_quality: 'STANDARD' | 'HIGH' | 'BEST_PHOTO';
+    id_card_customer_enabled?: boolean;
   } & PvcPrinterSettings;
   orders: AdminOrderRecord[];
   pvc_print_jobs: PvcPrintJobRecord[];
