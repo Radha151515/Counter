@@ -91,6 +91,26 @@ import {
   writePrivateFile,
 } from './server/security.ts';
 import { buildBrotherA4DiagnosticPdf, buildMasterA4PrintPdf, DocBuildItem } from './server/pdfBuilder.ts';
+import {
+  authorizePrintByBarcode,
+  createBillingCustomer,
+  createBillingInvoice,
+  createBillingItem,
+  ensureEntityBarcodes,
+  getBillingOverview,
+  getEffectiveUpiConfig,
+  getInvoiceDetails,
+  listBillingCustomers,
+  listBillingItems,
+  lookupBarcode,
+  recordInvoiceReprint,
+  seedDefaultBillingItems,
+  submitInvoicePayment,
+  updateBillingItem,
+  verifyInvoicePayment,
+  type BillingInvoiceRow,
+  type BillingPaymentRow,
+} from './server/billing.ts';
 
 interface AdminAuthedRequest extends Request {
   adminName?: string;
@@ -103,6 +123,8 @@ app.use(express.json({ limit: '1mb' }));
 
 // Idempotent startup backfill so existing verified orders, PVC cards, and passport prints appear in accounting
 backfillExistingAccounting();
+seedDefaultBillingItems();
+ensureEntityBarcodes();
 
 // Security headers (allow iframe embedding for AI Studio preview; do not set X-Frame-Options)
 app.use((_req, res, next) => {
@@ -4269,6 +4291,350 @@ app.delete('/api/admin/id-cards/:id', requireAdminAuth, (req: AdminAuthedRequest
   db.prepare('DELETE FROM id_card_records WHERE id = ?').run(id);
   logAudit('ADMIN', adminName, 'ID_CARD_DELETED', null, { card_code: row.card_code });
   res.json({ ok: true, deleted_card_code: row.card_code });
+});
+
+// ============================================================================
+// BARCODE MANAGEMENT, PRODUCT/SERVICE BILLING & UPI PAYMENT RECEIVING MODULE
+// ============================================================================
+app.get('/api/admin/billing/overview', requireAdminAuth, (_req, res) => {
+  try {
+    ensureEntityBarcodes();
+    res.json(getBillingOverview());
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'BILLING_OVERVIEW_FAILED' });
+  }
+});
+
+app.get('/api/admin/billing/barcode/:code', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const method = String(req.query.method || 'MANUAL').toUpperCase() === 'SCANNER' ? 'SCANNER' : 'MANUAL';
+  try {
+    ensureEntityBarcodes();
+    const result = lookupBarcode(String(req.params.code || ''), method, adminName);
+    if (!result.found) {
+      res.status(404).json(result);
+      return;
+    }
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'BARCODE_LOOKUP_FAILED' });
+  }
+});
+
+app.post('/api/admin/billing/barcode/authorize-print', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const b = req.body || {};
+  try {
+    const result = authorizePrintByBarcode({
+      barcodeCode: String(b.barcode_code || ''),
+      adminName,
+      note: typeof b.note === 'string' ? b.note : undefined,
+    });
+    res.json(result);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'AUTHORIZE_PRINT_FAILED';
+    res.status(msg.includes('PAYMENT_VERIFICATION') ? 409 : msg.includes('NOT_FOUND') ? 404 : 400).json({ error: msg });
+  }
+});
+
+app.get('/api/admin/billing/items', requireAdminAuth, (req, res) => {
+  const includeInactive = String(req.query.include_inactive || 'true') !== 'false';
+  res.json({ items: listBillingItems(includeInactive) });
+});
+
+app.post('/api/admin/billing/items', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const b = req.body || {};
+  try {
+    const ratePaise = b.rate_paise !== undefined ? Number(b.rate_paise) : Math.round(Number(b.rate_rupees || 0) * 100);
+    const taxRateBps = b.tax_rate_bps !== undefined ? Number(b.tax_rate_bps) : Math.round(Number(b.tax_percent || 0) * 100);
+    const item = createBillingItem({
+      itemName: b.item_name,
+      itemNameHi: b.item_name_hi,
+      itemCode: b.item_code,
+      barcodeCode: b.barcode_code,
+      category: b.category,
+      accountingServiceType: b.accounting_service_type,
+      printerRole: b.printer_role,
+      unitLabel: b.unit_label,
+      ratePaise,
+      taxRateBps,
+      defaultQty: b.default_qty,
+      isActive: b.is_active !== false,
+      adminName,
+    });
+    res.status(201).json({ ok: true, item });
+  } catch (err) {
+    const e = err as Error & { statusCode?: number };
+    res.status(e.statusCode || 400).json({ error: e.message || 'CREATE_ITEM_FAILED' });
+  }
+});
+
+app.post('/api/admin/billing/items/:id/update', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const id = Number(req.params.id);
+  const b = req.body || {};
+  try {
+    const ratePaise =
+      b.rate_paise !== undefined
+        ? Number(b.rate_paise)
+        : b.rate_rupees !== undefined
+          ? Math.round(Number(b.rate_rupees) * 100)
+          : undefined;
+    const taxRateBps =
+      b.tax_rate_bps !== undefined
+        ? Number(b.tax_rate_bps)
+        : b.tax_percent !== undefined
+          ? Math.round(Number(b.tax_percent) * 100)
+          : undefined;
+    const item = updateBillingItem(id, {
+      itemName: b.item_name,
+      itemNameHi: b.item_name_hi,
+      category: b.category,
+      unitLabel: b.unit_label,
+      ratePaise,
+      taxRateBps,
+      defaultQty: b.default_qty !== undefined ? Number(b.default_qty) : undefined,
+      isActive: b.is_active !== undefined ? Boolean(b.is_active) : undefined,
+      accountingServiceType: b.accounting_service_type,
+      printerRole: b.printer_role,
+      adminName,
+    });
+    res.json({ ok: true, item });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'UPDATE_ITEM_FAILED' });
+  }
+});
+
+app.get('/api/admin/billing/customers', requireAdminAuth, (req, res) => {
+  res.json({ customers: listBillingCustomers(String(req.query.search || '')) });
+});
+
+app.post('/api/admin/billing/customers', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const b = req.body || {};
+  try {
+    const customer = createBillingCustomer({
+      fullName: b.full_name,
+      mobile: b.mobile,
+      email: b.email,
+      address: b.address,
+      notes: b.notes,
+      barcodeCode: b.barcode_code,
+      adminName,
+    });
+    res.status(201).json({ ok: true, customer });
+  } catch (err) {
+    const e = err as Error & { statusCode?: number };
+    res.status(e.statusCode || 400).json({ error: e.message || 'CREATE_CUSTOMER_FAILED' });
+  }
+});
+
+app.get('/api/admin/billing/invoices/:id', requireAdminAuth, (req, res) => {
+  const id = Number(req.params.id);
+  if (!Number.isInteger(id) || id <= 0) {
+    res.status(400).json({ error: 'INVALID_INVOICE_ID' });
+    return;
+  }
+  try {
+    res.json(getInvoiceDetails(id));
+  } catch (err) {
+    res.status(404).json({ error: err instanceof Error ? err.message : 'INVOICE_NOT_FOUND' });
+  }
+});
+
+app.post('/api/admin/billing/invoices', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const b = req.body || {};
+  try {
+    const discountPaise =
+      b.discount_paise !== undefined ? Number(b.discount_paise) : Math.round(Number(b.discount_rupees || 0) * 100);
+    const items = Array.isArray(b.items)
+      ? b.items.map((it: Record<string, unknown>) => ({
+          itemId: it.item_id ? Number(it.item_id) : undefined,
+          barcodeCode: typeof it.barcode_code === 'string' ? it.barcode_code : undefined,
+          quantity: Number(it.quantity || 1),
+          unitRatePaise:
+            it.unit_rate_paise !== undefined
+              ? Number(it.unit_rate_paise)
+              : it.unit_rate_rupees !== undefined
+                ? Math.round(Number(it.unit_rate_rupees) * 100)
+                : undefined,
+        }))
+      : [];
+    const created = createBillingInvoice({
+      customerId: b.customer_id ? Number(b.customer_id) : null,
+      customerName: b.customer_name,
+      customerMobile: b.customer_mobile,
+      linkedOrderId: b.linked_order_id ? Number(b.linked_order_id) : null,
+      linkedPvcJobId: b.linked_pvc_job_id ? Number(b.linked_pvc_job_id) : null,
+      linkedDirectJobId: b.linked_direct_job_id ? Number(b.linked_direct_job_id) : null,
+      items,
+      discountPaise,
+      discountReason: b.discount_reason,
+      notes: b.notes,
+      adminName,
+    });
+    res.status(201).json({ ok: true, ...created });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'CREATE_INVOICE_FAILED' });
+  }
+});
+
+app.post('/api/admin/billing/invoices/:id/payments', requireAdminAuth, upload.single('screenshot'), (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const invoiceId = Number(req.params.id);
+  const b = req.body || {};
+  try {
+    const mode = String(b.payment_mode || '').trim().toUpperCase();
+    if (mode !== 'CASH' && mode !== 'UPI_QR') {
+      res.status(400).json({ error: 'INVALID_PAYMENT_MODE_MUST_BE_CASH_OR_UPI_QR' });
+      return;
+    }
+    const amountPaise =
+      b.amount_paise !== undefined ? Number(b.amount_paise) : Math.round(Number(b.amount_rupees || 0) * 100);
+    const result = submitInvoicePayment({
+      invoiceId,
+      paymentMode: mode,
+      amountPaise,
+      utrReference: typeof b.utr_reference === 'string' ? b.utr_reference : undefined,
+      screenshotBytes: req.file?.buffer,
+      submittedBy: adminName,
+      actorType: 'ADMIN',
+      cashConfirmed: b.cash_confirmed === true || String(b.cash_confirmed) === 'true',
+      upiVerified: b.upi_verified === true || String(b.upi_verified) === 'true',
+      notes: typeof b.notes === 'string' ? b.notes : undefined,
+    });
+    res.status(201).json({ ok: true, ...result });
+  } catch (err) {
+    const e = err as Error & { statusCode?: number };
+    res.status(e.statusCode || 400).json({ error: e.message || 'PAYMENT_SUBMIT_FAILED' });
+  }
+});
+
+app.post('/api/admin/billing/payments/:id/verify', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const paymentId = Number(req.params.id);
+  const b = req.body || {};
+  try {
+    const decision = String(b.decision || '').trim().toUpperCase();
+    if (decision !== 'VERIFY' && decision !== 'REJECT') {
+      res.status(400).json({ error: 'DECISION_MUST_BE_VERIFY_OR_REJECT' });
+      return;
+    }
+    const result = verifyInvoicePayment({
+      paymentId,
+      decision,
+      bankCreditConfirmed: b.bank_credit_confirmed === true || String(b.bank_credit_confirmed) === 'true',
+      cashReceivedConfirmed: b.cash_received_confirmed === true || String(b.cash_received_confirmed) === 'true',
+      utrReference: typeof b.utr_reference === 'string' ? b.utr_reference : undefined,
+      rejectionReason: typeof b.rejection_reason === 'string' ? b.rejection_reason : undefined,
+      adminName,
+    });
+    res.json({ ok: true, ...result });
+  } catch (err) {
+    const e = err as Error & { statusCode?: number };
+    res.status(e.statusCode || 400).json({ error: e.message || 'PAYMENT_VERIFY_FAILED' });
+  }
+});
+
+app.get('/api/admin/billing/payments/:id/screenshot', requireAdminAuth, (req, res) => {
+  const paymentId = Number(req.params.id);
+  const row = db
+    .prepare('SELECT screenshot_relpath, screenshot_mime FROM billing_payments WHERE id = ?')
+    .get(paymentId) as Pick<BillingPaymentRow, 'screenshot_relpath' | 'screenshot_mime'> | undefined;
+  if (!row || !row.screenshot_relpath) {
+    res.status(404).json({ error: 'SCREENSHOT_NOT_FOUND' });
+    return;
+  }
+  try {
+    const bytes = readPrivateFile(PAYMENT_PROOFS_DIR, row.screenshot_relpath);
+    res.setHeader('Content-Type', row.screenshot_mime || 'image/jpeg');
+    res.setHeader('Cache-Control', 'no-store');
+    res.send(bytes);
+  } catch {
+    res.status(404).json({ error: 'SCREENSHOT_FILE_MISSING' });
+  }
+});
+
+app.post('/api/admin/billing/invoices/:id/reprint', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const id = Number(req.params.id);
+  try {
+    const invoice = recordInvoiceReprint(id, adminName);
+    res.json({ ok: true, invoice });
+  } catch (err) {
+    res.status(404).json({ error: err instanceof Error ? err.message : 'REPRINT_LOG_FAILED' });
+  }
+});
+
+// Public invoice payment-proof endpoints (read-only minimal info + UTR/screenshot submit; NEVER marks PAID)
+app.get('/api/public/invoice/:invoiceNumber', (req, res) => {
+  const invNum = String(req.params.invoiceNumber || '').trim().toUpperCase();
+  const inv = db
+    .prepare('SELECT * FROM billing_invoices WHERE UPPER(invoice_number) = ?')
+    .get(invNum) as BillingInvoiceRow | undefined;
+  if (!inv) {
+    res.status(404).json({ error: 'INVOICE_NOT_FOUND' });
+    return;
+  }
+  res.json({
+    invoice_number: inv.invoice_number,
+    barcode_code: inv.barcode_code,
+    customer_name: inv.customer_name,
+    total_amount_paise: inv.total_amount_paise,
+    paid_verified_paise: inv.paid_verified_paise,
+    pending_verify_paise: inv.pending_verify_paise,
+    balance_due_paise: inv.balance_due_paise,
+    payment_state: inv.payment_state,
+    invoice_date: inv.invoice_date,
+    upi_config: getEffectiveUpiConfig(),
+  });
+});
+
+app.post('/api/public/invoice/:invoiceNumber/submit-payment', upload.single('screenshot'), (req, res) => {
+  const clientIp = req.ip || 'unknown';
+  if (!checkUploadRateLimit(clientIp, 20, 10 * 60 * 1000)) {
+    res.status(429).json({ error: 'RATE_LIMITED_TRY_AGAIN_LATER' });
+    return;
+  }
+  const invNum = String(req.params.invoiceNumber || '').trim().toUpperCase();
+  const inv = db
+    .prepare('SELECT * FROM billing_invoices WHERE UPPER(invoice_number) = ?')
+    .get(invNum) as BillingInvoiceRow | undefined;
+  if (!inv) {
+    res.status(404).json({ error: 'INVOICE_NOT_FOUND' });
+    return;
+  }
+  const b = req.body || {};
+  try {
+    const amountPaise =
+      b.amount_paise !== undefined
+        ? Number(b.amount_paise)
+        : Math.round(Number(b.amount_rupees || inv.balance_due_paise / 100) * 100);
+    const result = submitInvoicePayment({
+      invoiceId: inv.id,
+      paymentMode: 'UPI_QR',
+      amountPaise,
+      utrReference: typeof b.utr_reference === 'string' ? b.utr_reference : undefined,
+      screenshotBytes: req.file?.buffer,
+      submittedBy: inv.customer_name || 'Customer',
+      actorType: 'CUSTOMER',
+      cashConfirmed: false,
+      upiVerified: false,
+      notes: 'Customer submitted UPI proof (awaiting Admin bank credit verification)',
+    });
+    res.status(201).json({
+      ok: true,
+      payment_code: result.payment.payment_code,
+      verification_status: result.payment.verification_status,
+      balance_due_paise: result.invoice.balance_due_paise,
+      payment_state: result.invoice.payment_state,
+    });
+  } catch (err) {
+    const e = err as Error & { statusCode?: number };
+    res.status(e.statusCode || 400).json({ error: e.message || 'SUBMIT_PROOF_FAILED' });
+  }
 });
 
 // ============================================================================

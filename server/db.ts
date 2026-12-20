@@ -20,6 +20,7 @@ const migrationFiles = [
   './db/migrations/004_printing_photocopy_accounting.sql',
   './db/migrations/005_important_document_library.sql',
   './db/migrations/006_universal_print_monitor.sql',
+  './db/migrations/007_barcode_billing_upi.sql',
 ];
 for (const rel of migrationFiles) {
   const migrationSql = fs.readFileSync(path.resolve(rel), 'utf8');

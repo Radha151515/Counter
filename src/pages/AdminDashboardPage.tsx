@@ -29,6 +29,7 @@ import AccountingDashboard from '../components/AccountingDashboard';
 import ImportantDocumentLibrary from '../components/ImportantDocumentLibrary';
 import { WhatsAppDocumentScanner } from '../components/WhatsAppDocumentScanner';
 import { UniversalIdCardStudio } from '../components/UniversalIdCardStudio';
+import { BillingBarcodeStudio } from '../components/BillingBarcodeStudio';
 import {
   EPSON_L8050_PRESET,
   generateEpsonL8050TestCardBundle,
@@ -41,7 +42,7 @@ interface AdminDashboardPageProps {
   onIdCardMenuChanged?: (enabled: boolean) => void;
 }
 
-type AdminTab = 'ORDERS' | 'ACCOUNTING' | 'DOC_LIBRARY' | 'GOV_SERVICES' | 'WA_SCANNER' | 'PVC_STUDIO' | 'ID_CARD_STUDIO' | 'PASSPORT_STUDIO' | 'PRINTERS' | 'SETTINGS' | 'AUDIT';
+type AdminTab = 'ORDERS' | 'ACCOUNTING' | 'BILLING' | 'DOC_LIBRARY' | 'GOV_SERVICES' | 'WA_SCANNER' | 'PVC_STUDIO' | 'ID_CARD_STUDIO' | 'PASSPORT_STUDIO' | 'PRINTERS' | 'SETTINGS' | 'AUDIT';
 type OrderFilter = 'ALL' | 'UPI_PENDING' | 'CASH_PENDING' | 'QUEUE' | 'COMPLETED' | 'FAILED';
 
 export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
@@ -668,7 +669,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         <div className="flex flex-wrap items-center gap-2">
           {/* Segmented View Controls */}
           <div className="inline-flex flex-wrap items-center p-1 bg-slate-200/70 rounded-lg text-xs font-semibold">
-            {(['ORDERS', 'ACCOUNTING', 'DOC_LIBRARY', 'PRINTERS', 'GOV_SERVICES', 'WA_SCANNER', 'PVC_STUDIO', 'ID_CARD_STUDIO', 'PASSPORT_STUDIO', 'SETTINGS', 'AUDIT'] as AdminTab[]).map((t) => (
+            {(['ORDERS', 'ACCOUNTING', 'BILLING', 'DOC_LIBRARY', 'PRINTERS', 'GOV_SERVICES', 'WA_SCANNER', 'PVC_STUDIO', 'ID_CARD_STUDIO', 'PASSPORT_STUDIO', 'SETTINGS', 'AUDIT'] as AdminTab[]).map((t) => (
               <button
                 key={t}
                 type="button"
@@ -681,8 +682,10 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                   ? 'Orders & Verification'
                   : t === 'ACCOUNTING'
                     ? 'Accounting / हिसाब'
-                    : t === 'DOC_LIBRARY'
-                      ? 'Document Library / लाइब्रेरी'
+                    : t === 'BILLING'
+                      ? 'Billing & Barcode / बिलिंग'
+                      : t === 'DOC_LIBRARY'
+                        ? 'Document Library / लाइब्रेरी'
                       : t === 'PRINTERS'
                         ? 'Printers & Diagnostics'
                         : t === 'GOV_SERVICES'
@@ -737,7 +740,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       )}
 
       {/* 8 Summary KPI Strip (shown on Orders, Settings, Audit views) */}
-      {!['ACCOUNTING', 'DOC_LIBRARY', 'GOV_SERVICES', 'WA_SCANNER', 'PVC_STUDIO', 'ID_CARD_STUDIO', 'PASSPORT_STUDIO', 'PRINTERS'].includes(tab) && (
+      {!['ACCOUNTING', 'BILLING', 'DOC_LIBRARY', 'GOV_SERVICES', 'WA_SCANNER', 'PVC_STUDIO', 'ID_CARD_STUDIO', 'PASSPORT_STUDIO', 'PRINTERS'].includes(tab) && (
         <section className="grid grid-cols-2 sm:grid-cols-4 gap-3">
           {[
             { label: "Today's Total Orders", value: String(s?.todaysOrders ?? 0) },
@@ -765,6 +768,19 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
             onAdminTokenChange('');
             setDashboard(null);
           }}
+          onRefreshMainDashboard={() => void fetchDashboard(adminToken)}
+        />
+      )}
+
+      {/* ADMIN-ONLY BARCODE, BILLING & UPI PAYMENT RECEIVING STUDIO */}
+      {tab === 'BILLING' && (
+        <BillingBarcodeStudio
+          token={adminToken}
+          onAuthExpired={() => {
+            onAdminTokenChange('');
+            setDashboard(null);
+          }}
+          onNavigateTab={(target) => setTab(target)}
           onRefreshMainDashboard={() => void fetchDashboard(adminToken)}
         />
       )}
