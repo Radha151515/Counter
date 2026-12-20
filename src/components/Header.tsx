@@ -1,6 +1,6 @@
 import React from 'react';
 
-export type AppView = 'COUNTER' | 'DESK_QR' | 'ADMIN';
+export type AppView = 'COUNTER' | 'WA_SCANNER' | 'DESK_QR' | 'ADMIN';
 
 interface HeaderProps {
   activeView: AppView;
@@ -33,6 +33,17 @@ export const Header: React.FC<HeaderProps> = ({ activeView, onNavigate, isAdminS
             }`}
           >
             Print Counter
+          </button>
+          <button
+            type="button"
+            onClick={() => onNavigate('WA_SCANNER')}
+            className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
+              activeView === 'WA_SCANNER'
+                ? 'border-saffron text-royalblue font-semibold'
+                : 'border-transparent hover:text-royalblue'
+            }`}
+          >
+            WhatsApp Scanner
           </button>
           <button
             type="button"
@@ -86,6 +97,13 @@ export const Header: React.FC<HeaderProps> = ({ activeView, onNavigate, isAdminS
           className={`whitespace-nowrap shrink-0 ${activeView === 'COUNTER' ? 'text-royalblue font-semibold' : ''}`}
         >
           Print Counter
+        </button>
+        <button
+          type="button"
+          onClick={() => onNavigate('WA_SCANNER')}
+          className={`whitespace-nowrap shrink-0 ${activeView === 'WA_SCANNER' ? 'text-saffron font-semibold' : ''}`}
+        >
+          WA Scanner
         </button>
         <button
           type="button"

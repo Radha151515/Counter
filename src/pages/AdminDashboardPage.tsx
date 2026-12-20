@@ -27,6 +27,7 @@ import { PassportPhotoMaker } from '../components/PassportPhotoMaker';
 import { PrinterDiagnosticsPanel } from '../components/PrinterDiagnosticsPanel';
 import AccountingDashboard from '../components/AccountingDashboard';
 import ImportantDocumentLibrary from '../components/ImportantDocumentLibrary';
+import { WhatsAppDocumentScanner } from '../components/WhatsAppDocumentScanner';
 import {
   EPSON_L8050_PRESET,
   generateEpsonL8050TestCardBundle,
@@ -38,7 +39,7 @@ interface AdminDashboardPageProps {
   onAdminTokenChange: (token: string) => void;
 }
 
-type AdminTab = 'ORDERS' | 'ACCOUNTING' | 'DOC_LIBRARY' | 'GOV_SERVICES' | 'PVC_STUDIO' | 'PASSPORT_STUDIO' | 'PRINTERS' | 'SETTINGS' | 'AUDIT';
+type AdminTab = 'ORDERS' | 'ACCOUNTING' | 'DOC_LIBRARY' | 'GOV_SERVICES' | 'WA_SCANNER' | 'PVC_STUDIO' | 'PASSPORT_STUDIO' | 'PRINTERS' | 'SETTINGS' | 'AUDIT';
 type OrderFilter = 'ALL' | 'UPI_PENDING' | 'CASH_PENDING' | 'QUEUE' | 'COMPLETED' | 'FAILED';
 
 export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
@@ -664,7 +665,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
         <div className="flex flex-wrap items-center gap-2">
           {/* Segmented View Controls */}
           <div className="inline-flex flex-wrap items-center p-1 bg-slate-200/70 rounded-lg text-xs font-semibold">
-            {(['ORDERS', 'ACCOUNTING', 'DOC_LIBRARY', 'PRINTERS', 'GOV_SERVICES', 'PVC_STUDIO', 'PASSPORT_STUDIO', 'SETTINGS', 'AUDIT'] as AdminTab[]).map((t) => (
+            {(['ORDERS', 'ACCOUNTING', 'DOC_LIBRARY', 'PRINTERS', 'GOV_SERVICES', 'WA_SCANNER', 'PVC_STUDIO', 'PASSPORT_STUDIO', 'SETTINGS', 'AUDIT'] as AdminTab[]).map((t) => (
               <button
                 key={t}
                 type="button"
@@ -683,13 +684,15 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                         ? 'Printers & Diagnostics'
                         : t === 'GOV_SERVICES'
                           ? 'Govt Document Services'
-                          : t === 'PVC_STUDIO'
-                            ? 'PVC & Auto-Crop Studio'
-                            : t === 'PASSPORT_STUDIO'
-                              ? 'Passport Photo Maker'
-                              : t === 'SETTINGS'
-                                ? 'Settings & UPI QR'
-                                : 'Audit Logs'}
+                          : t === 'WA_SCANNER'
+                            ? 'WhatsApp Scanner'
+                            : t === 'PVC_STUDIO'
+                              ? 'PVC & Auto-Crop Studio'
+                              : t === 'PASSPORT_STUDIO'
+                                ? 'Passport Photo Maker'
+                                : t === 'SETTINGS'
+                                  ? 'Settings & UPI QR'
+                                  : 'Audit Logs'}
               </button>
             ))}
           </div>
@@ -729,7 +732,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       )}
 
       {/* 8 Summary KPI Strip (shown on Orders, Settings, Audit views) */}
-      {!['ACCOUNTING', 'DOC_LIBRARY', 'GOV_SERVICES', 'PVC_STUDIO', 'PASSPORT_STUDIO', 'PRINTERS'].includes(tab) && (
+      {!['ACCOUNTING', 'DOC_LIBRARY', 'GOV_SERVICES', 'WA_SCANNER', 'PVC_STUDIO', 'PASSPORT_STUDIO', 'PRINTERS'].includes(tab) && (
         <section className="grid grid-cols-2 sm:grid-cols-4 gap-3">
           {[
             { label: "Today's Total Orders", value: String(s?.todaysOrders ?? 0) },
@@ -789,6 +792,19 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       {/* ADMIN-ONLY DIRECT GOVERNMENT DOCUMENT SERVICES */}
       {tab === 'GOV_SERVICES' && (
         <GovDocumentServices onImportToPvcStudio={handleImportToPvcStudio} />
+      )}
+
+      {/* ADMIN-ONLY WHATSAPP DOCUMENT SCANNER & ONE-PAGE A4 PDF STUDIO */}
+      {tab === 'WA_SCANNER' && (
+        <WhatsAppDocumentScanner
+          isAdmin
+          adminToken={adminToken}
+          pricePerSheetPaise={dashboard?.settings.price_per_sheet_paise ?? 1000}
+          brotherPrinterName={dashboard?.settings.selected_printer_name || 'Brother DCP-B7640DWB'}
+          agentOnline={Boolean(agent?.online)}
+          brotherOnline={Boolean(agent?.printer_online)}
+          onRefreshDashboard={() => void fetchDashboard(adminToken)}
+        />
       )}
 
       {/* ADMIN-ONLY ALL-DOCUMENT PVC & AUTO-CROP STUDIO */}

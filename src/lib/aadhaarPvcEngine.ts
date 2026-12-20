@@ -1,6 +1,21 @@
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import { PDFDocument, rgb } from 'pdf-lib';
+import {
+  applyCardAdjustmentsToCanvas,
+  CardAdjustmentSettings,
+  detectCardQuadAndConfidence,
+  hasSignificantAdjustments,
+  injectJpegDpiMetadata,
+  isAxisAlignedQuad,
+  NEUTRAL_CARD_ADJUSTMENTS,
+  PerspectiveQuad,
+  SmartCardDetectionResult,
+  warpPerspectiveToCanvas,
+} from './pvcImageProcessing';
+
+export type { CardAdjustmentSettings, PerspectiveQuad, SmartCardDetectionResult };
+export { NEUTRAL_CARD_ADJUSTMENTS };
 
 // Bundle PDF.js worker locally with Vite (zero external CDN or third-party requests)
 pdfjsLib.GlobalWorkerOptions.workerSrc = pdfWorkerUrl;
@@ -39,8 +54,10 @@ export type RotationDegrees = 0 | 90 | 180 | 270;
 export type PvcDocumentType =
   | 'AADHAAR'
   | 'PAN'
-  | 'ABHA'
   | 'JAN_AADHAAR'
+  | 'AYUSHMAN'
+  | 'ABHA'
+  | 'VOTER_ID'
   | 'RC'
   | 'DL'
   | 'FARMER_ID'
@@ -49,8 +66,10 @@ export type PvcDocumentType =
 export const PVC_DOCUMENT_LABELS: Record<PvcDocumentType, { label: string; hi: string; slug: string }> = {
   AADHAAR: { label: 'Aadhaar / e-Aadhaar', hi: 'आधार कार्ड', slug: 'aadhaar' },
   PAN: { label: 'PAN / e-PAN', hi: 'पैन कार्ड', slug: 'pan' },
-  ABHA: { label: 'ABHA Health Card', hi: 'आभा कार्ड', slug: 'abha' },
   JAN_AADHAAR: { label: 'Jan Aadhaar', hi: 'जन आधार', slug: 'jan-aadhaar' },
+  AYUSHMAN: { label: 'Ayushman Bharat (PM-JAY)', hi: 'आयुष्मान कार्ड', slug: 'ayushman' },
+  ABHA: { label: 'ABHA Health Card', hi: 'आभा कार्ड', slug: 'abha' },
+  VOTER_ID: { label: 'Voter ID / EPIC', hi: 'मतदाता पहचान पत्र', slug: 'voter-id' },
   RC: { label: 'Vehicle RC', hi: 'वाहन आरसी', slug: 'rc' },
   DL: { label: 'Driving Licence (DL)', hi: 'ड्राइविंग लाइसेंस', slug: 'dl' },
   FARMER_ID: { label: 'Farmer ID', hi: 'किसान आईडी', slug: 'farmer-id' },
@@ -98,6 +117,7 @@ export interface PvcExportBundle {
   backCardPdf: (GeneratedAsset & { bytes: Uint8Array }) | null; // Exact 86x54mm Landscape PDF for Back pass
   twoSidedCardPdf: GeneratedAsset | null; // 2-Page 86x54mm Landscape PDF (Epson Photo+ 2-Sided compatible)
   effectiveDpi: number;
+  dpiMetadataEmbedded: number;
   jpegQualityPercent: number;
   safetyMarginMm: number;
   singleSided: boolean;
@@ -777,6 +797,124 @@ export async function removeExtraBorderInsideCrop(
   });
 }
 
+// Unified One-Click Auto Crop, Perspective/Skew Detection & Safe Auto Tone Analysis.
+// Strictly preserves card borders, text, photos, QR codes, and barcodes.
+// Flags manualCropRequired: true whenever detection confidence is low.
+export async function autoAnalyzeAndAdjustCardSurface(
+  surfaceBlobUrl: string,
+  preset: 'FULL' | 'EAADHAAR_FRONT' | 'EAADHAAR_BACK',
+  safetyMarginMm = 0,
+  lockPvcRatio = true,
+): Promise<SmartCardDetectionResult & { trimmedWhiteMargin: boolean; strippedOuterBorderLine: boolean }> {
+  const { rgba, width, height } = await sampleSurfaceRgba(surfaceBlobUrl, 1100);
+
+  let searchRegion: NormalizedCropRect = { x: 0, y: 0, width: 1, height: 1 };
+  if (preset === 'EAADHAAR_FRONT') {
+    searchRegion = { x: 0.01, y: 0.56, width: 0.49, height: 0.43 };
+  } else if (preset === 'EAADHAAR_BACK') {
+    searchRegion = { x: 0.50, y: 0.56, width: 0.49, height: 0.43 };
+  }
+
+  // Step 1: Run our safe white/black margin + dotted cut-line stripper first
+  const marginResult = detectCardBoundaryFromRgba(rgba, width, height, {
+    searchRegion,
+    safetyMarginMm,
+    lockPvcRatio,
+  });
+
+  // Step 2: For full card scans/photos (non-eAadhaar-split PDF), also run 4-corner perspective quad detection
+  if (preset === 'FULL') {
+    const quadResult = detectCardQuadAndConfidence(rgba, width, height, {
+      searchRegion,
+      safetyPaddingFrac: Math.max(0.01, safetyMarginMm / 120),
+    });
+
+    // If perspective tilt was clearly detected with medium/high confidence, prefer perspective quad!
+    if (quadResult.detected && !quadResult.manualCropRequired && quadResult.quad && quadResult.hasPerspectiveTilt) {
+      return {
+        ...quadResult,
+        trimmedWhiteMargin: marginResult.trimmedWhiteMargin,
+        strippedOuterBorderLine: marginResult.strippedOuterBorderLine,
+      };
+    }
+
+    // If quad detector explicitly says low confidence AND margin stripper didn't clearly remove a margin/cut-line,
+    // request Manual Crop instead of guessing!
+    if (
+      quadResult.manualCropRequired &&
+      !marginResult.trimmedWhiteMargin &&
+      !marginResult.strippedOuterBorderLine
+    ) {
+      return {
+        ...quadResult,
+        trimmedWhiteMargin: false,
+        strippedOuterBorderLine: false,
+      };
+    }
+
+    // Otherwise use the ultra-safe margin/cut-line result if it succeeded cleanly
+    if (marginResult.confidence !== 'FALLBACK') {
+      const score = marginResult.confidence === 'HIGH' ? Math.max(82, quadResult.confidenceScore) : Math.max(66, quadResult.confidenceScore);
+      return {
+        detected: true,
+        confidence: marginResult.confidence,
+        confidenceScore: score,
+        manualCropRequired: false,
+        quad: null,
+        crop: marginResult.crop,
+        skewAngleDeg: quadResult.skewAngleDeg,
+        hasPerspectiveTilt: false,
+        recommendedAdjustments: quadResult.recommendedAdjustments,
+        reason: marginResult.note,
+        trimmedWhiteMargin: marginResult.trimmedWhiteMargin,
+        strippedOuterBorderLine: marginResult.strippedOuterBorderLine,
+      };
+    }
+
+    return {
+      ...quadResult,
+      manualCropRequired: true,
+      confidence: 'LOW',
+      trimmedWhiteMargin: marginResult.trimmedWhiteMargin,
+      strippedOuterBorderLine: marginResult.strippedOuterBorderLine,
+    };
+  }
+
+  // e-Aadhaar split PDF preset: check margin stripper confidence
+  const eAadhaarTone = detectCardQuadAndConfidence(rgba, width, height, { searchRegion: marginResult.crop }).recommendedAdjustments;
+  if (marginResult.confidence === 'FALLBACK') {
+    return {
+      detected: false,
+      confidence: 'LOW',
+      confidenceScore: 35,
+      manualCropRequired: true,
+      quad: null,
+      crop: marginResult.crop,
+      skewAngleDeg: 0,
+      hasPerspectiveTilt: false,
+      recommendedAdjustments: eAadhaarTone,
+      reason: 'Card border inside e-Aadhaar PDF was faint. Please confirm crop manually before exporting.',
+      trimmedWhiteMargin: false,
+      strippedOuterBorderLine: false,
+    };
+  }
+
+  return {
+    detected: true,
+    confidence: marginResult.confidence,
+    confidenceScore: marginResult.confidence === 'HIGH' ? 92 : 74,
+    manualCropRequired: false,
+    quad: null,
+    crop: marginResult.crop,
+    skewAngleDeg: 0,
+    hasPerspectiveTilt: false,
+    recommendedAdjustments: eAadhaarTone,
+    reason: marginResult.note,
+    trimmedWhiteMargin: marginResult.trimmedWhiteMargin,
+    strippedOuterBorderLine: marginResult.strippedOuterBorderLine,
+  };
+}
+
 // ============================================================================
 // 1:1 PREVIEW & 600 DPI EXPORT PIPELINE (JPG + PRINT-READY PDF)
 // Both preview and final export share the exact same crop & fill projection
@@ -821,6 +959,11 @@ function drawCroppedRegionToCardCanvas(
 export async function renderCropPreviewThumbnail(
   previewUrl: string,
   crop: NormalizedCropRect,
+  options?: {
+    quad?: PerspectiveQuad | null;
+    adjustments?: CardAdjustmentSettings | null;
+    targetAspectRatio?: number;
+  },
 ): Promise<string> {
   const img = await new Promise<HTMLImageElement>((resolve, reject) => {
     const el = new Image();
@@ -830,8 +973,17 @@ export async function renderCropPreviewThumbnail(
   });
 
   const outW = 720;
-  const outH = Math.round(outW / PVC_ASPECT_RATIO);
-  const canvas = drawCroppedRegionToCardCanvas(img, img.naturalWidth, img.naturalHeight, crop, outW, outH);
+  const outH = Math.round(outW / (options?.targetAspectRatio || PVC_ASPECT_RATIO));
+  const useQuad = options?.quad && !isAxisAlignedQuad(options.quad, 0.005);
+
+  const canvas = useQuad
+    ? warpPerspectiveToCanvas(img, img.naturalWidth, img.naturalHeight, options!.quad!, outW, outH)
+    : drawCroppedRegionToCardCanvas(img, img.naturalWidth, img.naturalHeight, crop, outW, outH);
+
+  if (options?.adjustments && hasSignificantAdjustments(options.adjustments)) {
+    applyCardAdjustmentsToCanvas(canvas, options.adjustments);
+  }
+
   const blob = await canvasToBlob(canvas, 'image/jpeg', 0.94);
   releaseCanvas(canvas);
   return URL.createObjectURL(blob);
@@ -1125,16 +1277,72 @@ export interface ExportSideSource {
   rotation: RotationDegrees;
   fineAngleDeg?: number;
   crop: NormalizedCropRect;
+  quad?: PerspectiveQuad | null;
+  adjustments?: CardAdjustmentSettings | null;
+}
+
+async function renderPdfQuadToCardCanvas(
+  pdfDoc: LocalPdfDocument,
+  pageNumber: number,
+  rotation: RotationDegrees,
+  fineAngleDeg: number,
+  quad: PerspectiveQuad,
+  targetCardW: number,
+  targetCardH: number,
+): Promise<HTMLCanvasElement> {
+  const page = await pdfDoc.doc.getPage(pageNumber);
+  const baseVp = page.getViewport({ scale: 1, rotation });
+  const maxPageScale = Math.min(4.0, 2600 / Math.max(baseVp.width, baseVp.height));
+  const vp = page.getViewport({ scale: Math.max(1.5, maxPageScale), rotation });
+  let fullCanvas = document.createElement('canvas');
+  fullCanvas.width = Math.round(vp.width);
+  fullCanvas.height = Math.round(vp.height);
+  const fCtx = fullCanvas.getContext('2d');
+  if (!fCtx) throw new Error('CANVAS_CONTEXT_UNAVAILABLE');
+  fCtx.fillStyle = '#FFFFFF';
+  fCtx.fillRect(0, 0, fullCanvas.width, fullCanvas.height);
+
+  await page.render({ canvasContext: fCtx, viewport: vp, canvas: fullCanvas }).promise;
+  fullCanvas = applyFineRotationToCanvas(fullCanvas, fineAngleDeg);
+  const warped = warpPerspectiveToCanvas(fullCanvas, fullCanvas.width, fullCanvas.height, quad, targetCardW, targetCardH);
+  releaseCanvas(fullCanvas);
+  page.cleanup();
+  return warped;
+}
+
+function renderImageQuadToCardCanvas(
+  img: HTMLImageElement,
+  rotation: RotationDegrees,
+  fineAngleDeg: number,
+  quad: PerspectiveQuad,
+  targetCardW: number,
+  targetCardH: number,
+): HTMLCanvasElement {
+  const rot = getRotatedDimensions(img.naturalWidth, img.naturalHeight, rotation);
+  const maxDim = Math.max(rot.width, rot.height);
+  const scale = maxDim > 2600 ? 2600 / maxDim : 1;
+  const w = Math.max(1, Math.round(rot.width * scale));
+  const h = Math.max(1, Math.round(rot.height * scale));
+  const fullRotated = drawRotatedImageToCanvas(img, rotation, fineAngleDeg, w, h);
+  const warped = warpPerspectiveToCanvas(fullRotated, w, h, quad, targetCardW, targetCardH);
+  releaseCanvas(fullRotated);
+  return warped;
 }
 
 export async function generateHighQualityPvcJpgs(
   frontSource: ExportSideSource,
   backSource: ExportSideSource | null,
-  options: { docType?: PvcDocumentType; safetyMarginMm?: number; printerPreset?: PvcPrinterPresetId } = {},
+  options: {
+    docType?: PvcDocumentType;
+    safetyMarginMm?: number;
+    printerPreset?: PvcPrinterPresetId;
+    jpegQuality?: number; // clamped to 0.95..1.00
+  } = {},
 ): Promise<PvcExportBundle> {
   const docSlug = PVC_DOCUMENT_LABELS[options.docType || 'AADHAAR'].slug;
   const safetyMarginMm = options.safetyMarginMm ?? 0;
   const printerPreset: PvcPrinterPresetId = options.printerPreset || 'EPSON_L8050_PVC';
+  const jpegQuality = Math.max(0.95, Math.min(1.0, options.jpegQuality ?? HIGH_QUALITY_JPEG));
 
   const isEpsonL8050 = printerPreset === 'EPSON_L8050_PVC';
   const cardWidthMm = isEpsonL8050 ? EPSON_L8050_PRESET.widthMm : PVC_WIDTH_MM;
@@ -1149,27 +1357,106 @@ export async function generateHighQualityPvcJpgs(
 
   const frontIsPdf = frontSource.kind === 'PDF' && Boolean(frontSource.pdfDoc);
   const backIsPdf = backSource !== null && backSource.kind === 'PDF' && Boolean(backSource.pdfDoc);
+  const frontUseQuad = Boolean(frontSource.quad && !isAxisAlignedQuad(frontSource.quad, 0.005));
+  const backUseQuad = Boolean(backSource?.quad && !isAxisAlignedQuad(backSource.quad, 0.005));
 
-  if (frontIsPdf && (!backSource || backIsPdf)) {
-    frontCard = await renderPdfRegionCanvas(
-      frontSource.pdfDoc!,
-      frontSource.pageNumber || 1,
-      frontSource.rotation,
-      frontSource.fineAngleDeg || 0,
-      frontSource.crop,
-      cardW,
-      cardH,
-    );
-    if (backSource && backSource.pdfDoc) {
-      backCard = await renderPdfRegionCanvas(
-        backSource.pdfDoc,
-        backSource.pageNumber || 1,
-        backSource.rotation,
-        backSource.fineAngleDeg || 0,
-        backSource.crop,
-        cardW,
-        cardH,
-      );
+  if (frontUseQuad || backUseQuad || (frontIsPdf && (!backSource || backIsPdf))) {
+    frontCard = frontUseQuad
+      ? frontIsPdf
+        ? await renderPdfQuadToCardCanvas(
+            frontSource.pdfDoc!,
+            frontSource.pageNumber || 1,
+            frontSource.rotation,
+            frontSource.fineAngleDeg || 0,
+            frontSource.quad!,
+            cardW,
+            cardH,
+          )
+        : renderImageQuadToCardCanvas(
+            frontSource.image!,
+            frontSource.rotation,
+            frontSource.fineAngleDeg || 0,
+            frontSource.quad!,
+            cardW,
+            cardH,
+          )
+      : frontIsPdf
+        ? await renderPdfRegionCanvas(
+            frontSource.pdfDoc!,
+            frontSource.pageNumber || 1,
+            frontSource.rotation,
+            frontSource.fineAngleDeg || 0,
+            frontSource.crop,
+            cardW,
+            cardH,
+          )
+        : (() => {
+            const raw = renderImageRegionCanvas(
+              frontSource.image!,
+              frontSource.rotation,
+              frontSource.fineAngleDeg || 0,
+              frontSource.crop,
+            );
+            const normalized = drawCroppedRegionToCardCanvas(
+              raw,
+              raw.width,
+              raw.height,
+              { x: 0, y: 0, width: 1, height: 1 },
+              cardW,
+              cardH,
+            );
+            releaseCanvas(raw);
+            return normalized;
+          })();
+
+    if (backSource) {
+      backCard = backUseQuad
+        ? backIsPdf
+          ? await renderPdfQuadToCardCanvas(
+              backSource.pdfDoc!,
+              backSource.pageNumber || 1,
+              backSource.rotation,
+              backSource.fineAngleDeg || 0,
+              backSource.quad!,
+              cardW,
+              cardH,
+            )
+          : renderImageQuadToCardCanvas(
+              backSource.image!,
+              backSource.rotation,
+              backSource.fineAngleDeg || 0,
+              backSource.quad!,
+              cardW,
+              cardH,
+            )
+        : backIsPdf
+          ? await renderPdfRegionCanvas(
+              backSource.pdfDoc!,
+              backSource.pageNumber || 1,
+              backSource.rotation,
+              backSource.fineAngleDeg || 0,
+              backSource.crop,
+              cardW,
+              cardH,
+            )
+          : (() => {
+              const raw = renderImageRegionCanvas(
+                backSource.image!,
+                backSource.rotation,
+                backSource.fineAngleDeg || 0,
+                backSource.crop,
+              );
+              const normalized = drawCroppedRegionToCardCanvas(
+                raw,
+                raw.width,
+                raw.height,
+                { x: 0, y: 0, width: 1, height: 1 },
+                cardW,
+                cardH,
+              );
+              releaseCanvas(raw);
+              return normalized;
+            })();
     }
   } else {
     const frontRaw = frontIsPdf
@@ -1227,6 +1514,14 @@ export async function generateHighQualityPvcJpgs(
     }
   }
 
+  // Apply non-destructive brightness / contrast / subtle sharpness adjustments to separate output canvases
+  if (frontSource.adjustments && hasSignificantAdjustments(frontSource.adjustments)) {
+    applyCardAdjustmentsToCanvas(frontCard, frontSource.adjustments);
+  }
+  if (backCard && backSource?.adjustments && hasSignificantAdjustments(backSource.adjustments)) {
+    applyCardAdjustmentsToCanvas(backCard, backSource.adjustments);
+  }
+
   // Tightly aligned combined side-by-side output — ZERO chunky outer white border
   const centerGapPx = Math.max(12, Math.round((1.2 / cardWidthMm) * cardW));
   const combinedW = backCard ? cardW * 2 + centerGapPx : cardW;
@@ -1249,24 +1544,37 @@ export async function generateHighQualityPvcJpgs(
     cCtx.drawImage(backCard, cardW + centerGapPx, 0);
   }
 
-  const [combinedBlob, frontBlob, backBlob] = await Promise.all([
-    canvasToBlob(combinedCanvas, 'image/jpeg', HIGH_QUALITY_JPEG),
-    canvasToBlob(frontCard, 'image/jpeg', HIGH_QUALITY_JPEG),
-    backCard ? canvasToBlob(backCard, 'image/jpeg', HIGH_QUALITY_JPEG) : Promise.resolve(null),
+  const [rawCombinedBlob, rawFrontBlob, rawBackBlob] = await Promise.all([
+    canvasToBlob(combinedCanvas, 'image/jpeg', jpegQuality),
+    canvasToBlob(frontCard, 'image/jpeg', jpegQuality),
+    backCard ? canvasToBlob(backCard, 'image/jpeg', jpegQuality) : Promise.resolve(null),
   ]);
 
   releaseCanvas(combinedCanvas);
   releaseCanvas(frontCard);
   if (backCard) releaseCanvas(backCard);
 
+  // Stamp real JFIF APP0 DPI metadata (300 DPI for Epson L8050, effective DPI for 600 DPI preset)
+  const effectiveDpi = isEpsonL8050 ? EPSON_L8050_PRESET.dpi : Math.round((cardW / cardWidthMm) * 25.4);
+  const dpiToEmbed = isEpsonL8050 ? 300 : Math.max(300, effectiveDpi);
+
+  const rawCombinedBytes = new Uint8Array(await rawCombinedBlob.arrayBuffer());
+  const rawFrontBytes = new Uint8Array(await rawFrontBlob.arrayBuffer());
+  const rawBackBytes = rawBackBlob ? new Uint8Array(await rawBackBlob.arrayBuffer()) : null;
+
+  const combinedBytes = injectJpegDpiMetadata(rawCombinedBytes, dpiToEmbed);
+  const frontJpgBytes = injectJpegDpiMetadata(rawFrontBytes, dpiToEmbed);
+  const backJpgBytes = rawBackBytes ? injectJpegDpiMetadata(rawBackBytes, dpiToEmbed) : null;
+
+  const combinedBlob = new Blob([new Uint8Array(combinedBytes)], { type: 'image/jpeg' });
+  const frontBlob = new Blob([new Uint8Array(frontJpgBytes)], { type: 'image/jpeg' });
+  const backBlob = backJpgBytes ? new Blob([new Uint8Array(backJpgBytes)], { type: 'image/jpeg' }) : null;
+
   // Build exact-scale PDFs:
   // 1) A4 sheet PDF (existing compatibility)
   // 2) Exact 86x54mm (or 85.6x54mm) Landscape Front PDF (for Epson L8050 Pass 1)
   // 3) Exact 86x54mm (or 85.6x54mm) Landscape Back PDF (for Epson L8050 Pass 2)
   // 4) Exact 2-Page 86x54mm Landscape PDF (for Epson Photo+ 2-Sided workflow)
-  const frontJpgBytes = new Uint8Array(await frontBlob.arrayBuffer());
-  const backJpgBytes = backBlob ? new Uint8Array(await backBlob.arrayBuffer()) : null;
-
   const [a4PdfBytes, frontCardPdfBytes, backCardPdfBytes, twoSidedPdfBytes] = await Promise.all([
     generatePvcPrintPdfBytes(frontJpgBytes, backJpgBytes, cardWidthMm, cardHeightMm),
     generateExactCardPdfBytes([frontJpgBytes], cardWidthMm, cardHeightMm),
@@ -1280,7 +1588,6 @@ export async function generateHighQualityPvcJpgs(
   const twoSidedPdfBlob = twoSidedPdfBytes ? new Blob([new Uint8Array(twoSidedPdfBytes)], { type: 'application/pdf' }) : null;
 
   const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-  const effectiveDpi = isEpsonL8050 ? EPSON_L8050_PRESET.dpi : Math.round((cardW / cardWidthMm) * 25.4);
   const presetTag = isEpsonL8050 ? 'epson-l8050-86x54mm' : 'pvc-600dpi';
 
   return {
@@ -1346,7 +1653,8 @@ export async function generateHighQualityPvcJpgs(
         }
       : null,
     effectiveDpi,
-    jpegQualityPercent: Math.round(HIGH_QUALITY_JPEG * 100),
+    dpiMetadataEmbedded: dpiToEmbed,
+    jpegQualityPercent: Math.round(jpegQuality * 100),
     safetyMarginMm,
     singleSided: !backBlob,
   };

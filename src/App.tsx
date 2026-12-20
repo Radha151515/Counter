@@ -3,6 +3,7 @@ import { AppView, Header } from './components/Header';
 import { CustomerCounterPage } from './pages/CustomerCounterPage';
 import { CounterQrPosterPage } from './pages/CounterQrPosterPage';
 import { AdminDashboardPage } from './pages/AdminDashboardPage';
+import { WhatsAppDocumentScanner } from './components/WhatsAppDocumentScanner';
 import type { ActiveCustomerOrderSession } from './types';
 
 export default function App() {
@@ -32,6 +33,15 @@ export default function App() {
           <CustomerCounterPage
             activeSession={customerSession}
             onSessionChange={setCustomerSession}
+          />
+        )}
+        {activeView === 'WA_SCANNER' && (
+          <WhatsAppDocumentScanner
+            isAdmin={false}
+            onOrderCreated={(session) => {
+              setCustomerSession(session);
+              setActiveView('COUNTER');
+            }}
           />
         )}
         {activeView === 'DESK_QR' && <CounterQrPosterPage />}

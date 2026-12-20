@@ -4,6 +4,7 @@ import express, { Request, Response, NextFunction } from 'express';
 import multer from 'multer';
 import path from 'path';
 import fs from 'fs';
+import { PDFDocument } from 'pdf-lib';
 import { createServer as createViteServer } from 'vite';
 import {
   AccountingEntryRow,
@@ -1995,6 +1996,122 @@ app.post('/api/admin/passport-print/dispatch', requireAdminAuth, upload.single('
     });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'PASSPORT_PRINT_DISPATCH_FAILED' });
+  }
+});
+
+// Admin-only WhatsApp Document Scanner A4 Print Dispatch (Strictly Brother DCP-B7640DWB A4 default, zero Letter fallback)
+app.post('/api/admin/scanner-print/dispatch', requireAdminAuth, upload.single('scanner_pdf'), async (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const file = req.file;
+  if (!file) {
+    res.status(400).json({ error: 'SCANNER_A4_PDF_REQUIRED' });
+    return;
+  }
+
+  try {
+    const mime = detectMagicBytesMime(file.buffer, 25 * 1024 * 1024);
+    if (mime !== 'application/pdf') {
+      res.status(400).json({ error: 'SCANNER_PRINT_FILE_MUST_BE_PDF' });
+      return;
+    }
+
+    // Strict A4 verification — reject empty PDFs and accidental Letter/wrong paper sizes
+    const parsedPdf = await PDFDocument.load(file.buffer, { ignoreEncryption: false });
+    const pageCount = parsedPdf.getPageCount();
+    if (pageCount < 1) {
+      res.status(400).json({ error: 'EMPTY_PDF_NOT_ALLOWED' });
+      return;
+    }
+
+    const firstPage = parsedPdf.getPage(0);
+    const { width: pw, height: ph } = firstPage.getSize();
+    const isA4Portrait = Math.abs(pw - 595.28) <= 12 && Math.abs(ph - 841.89) <= 12;
+    const isA4Landscape = Math.abs(pw - 841.89) <= 12 && Math.abs(ph - 595.28) <= 12;
+    if (!isA4Portrait && !isA4Landscape) {
+      res.status(400).json({
+        error: `STRICT_A4_PAPER_REQUIRED: Detected ${Math.round(pw)}x${Math.round(ph)} pt instead of A4 (595x842 pt). Letter or non-A4 fallback is blocked.`,
+      });
+      return;
+    }
+
+    const b = req.body || {};
+    const requestedPaper = String(b.paper_size || 'A4').trim().toUpperCase();
+    if (requestedPaper !== 'A4') {
+      res.status(400).json({ error: 'STRICT_A4_ONLY_LETTER_FALLBACK_BLOCKED' });
+      return;
+    }
+
+    const s = getSettings();
+    const idempotencyKey = String(b.idempotency_key || `wascanner-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`)
+      .trim()
+      .slice(0, 80);
+
+    const existing = db
+      .prepare('SELECT id, job_code, job_status FROM direct_print_jobs WHERE idempotency_key = ?')
+      .get(idempotencyKey) as { id: number; job_code: string; job_status: string } | undefined;
+    if (existing) {
+      res.status(409).json({ error: 'DUPLICATE_SCANNER_PRINT_PREVENTED', existing_job: existing });
+      return;
+    }
+
+    const assignedPrinter = String(b.printer_name || s.selected_printer_name || 'Brother DCP-B7640DWB').trim().slice(0, 120);
+    const orientation: 'PORTRAIT' | 'LANDSCAPE' = isA4Landscape ? 'LANDSCAPE' : 'PORTRAIT';
+    const copies = Math.max(1, Math.min(s.max_copies || 20, Number(b.copies || 1)));
+    const duplexMode: 'SIMPLEX' | 'DUPLEX' = String(b.print_mode || 'SIMPLEX').toUpperCase() === 'DUPLEX' ? 'DUPLEX' : 'SIMPLEX';
+    const quality = ['DRAFT_BW', 'STANDARD_BW', 'HIGH_BW'].includes(String(b.print_quality || ''))
+      ? String(b.print_quality)
+      : s.brother_print_quality || 'STANDARD_BW';
+
+    const jobCode = `WASCN-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+    const relpath = `${jobCode}.pdf`;
+    writePrivateFile(DIRECT_JOBS_DIR, relpath, file.buffer);
+
+    const info = db
+      .prepare(
+        `INSERT INTO direct_print_jobs (
+          job_code, idempotency_key, job_type, printer_role, assigned_printer,
+          paper_size, orientation, color_mode, print_quality, copies, scale_percent,
+          pdf_relpath, job_status, created_by_admin
+        ) VALUES (?, ?, 'ADMIN_DIRECT_PDF', 'A4_BROTHER', ?, 'A4', ?, 'MONOCHROME', ?, ?, 100, ?, 'QUEUED', ?)`,
+      )
+      .run(jobCode, idempotencyKey, assignedPrinter, orientation, quality, copies, relpath, adminName);
+
+    const jobId = Number(info.lastInsertRowid);
+    logAudit('ADMIN', adminName, 'WHATSAPP_SCANNER_A4_PRINT_QUEUED', null, {
+      direct_job_id: jobId,
+      job_code: jobCode,
+      assigned_printer: assignedPrinter,
+      paper_size: 'A4',
+      orientation,
+      page_count: pageCount,
+      copies,
+      duplex_mode: duplexMode,
+    });
+
+    const created = db.prepare('SELECT * FROM direct_print_jobs WHERE id = ?').get(jobId) as DirectPrintJobRow;
+    const rawPay = String(b.payment_mode || 'CASH').toUpperCase();
+    const paymentMode: 'CASH' | 'UPI_QR' | 'UNPAID' =
+      rawPay === 'UPI_QR' ? 'UPI_QR' : rawPay === 'UNPAID' ? 'UNPAID' : 'CASH';
+
+    recordDirectJobAccounting(created, {
+      pagesPerCopy: pageCount,
+      duplexMode,
+      notesOverride: `WhatsApp Document Scanner (${pageCount} A4 page${pageCount === 1 ? '' : 's'})`,
+      paymentMode,
+      verificationLevel: 'SUBMITTED',
+      actorAdmin: adminName,
+    });
+
+    const totalAmountPaise = pageCount * copies * (s.price_per_sheet_paise || 1000);
+    res.status(201).json({
+      ok: true,
+      job: created,
+      page_count: pageCount,
+      total_amount_paise: totalAmountPaise,
+      message: `Authorized A4 print queued (${jobCode}) for ${assignedPrinter} · ${pageCount} A4 page${pageCount === 1 ? '' : 's'} × ${copies} cop${copies === 1 ? 'y' : 'ies'} (strict A4, 100% scale, no Letter fallback).`,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'SCANNER_PRINT_DISPATCH_FAILED' });
   }
 });
 
