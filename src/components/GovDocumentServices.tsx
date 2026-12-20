@@ -168,7 +168,7 @@ export const GovDocumentServices: React.FC<GovDocumentServicesProps> = ({ onImpo
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <span className="font-bold text-royalblue">Unified Official Document Workflow</span>
           <span className="text-slate-500">
-            Supports Aadhaar · PAN · ABHA · Jan Aadhaar · RC · DL · Farmer ID · Other IDs
+            Supports Aadhaar · PAN · ABHA · Jan Aadhaar · RC · DL · Other IDs
           </span>
         </div>
         <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-medium text-slate-700">
@@ -201,7 +201,7 @@ export const GovDocumentServices: React.FC<GovDocumentServicesProps> = ({ onImpo
             ['PAN', 'PAN Direct Services'],
             ['PAN_LINK', 'PAN / Aadhaar Link Verification'],
             ['ABHA', 'ABHA Direct Services'],
-            ['OTHER_IDS', 'Jan Aadhaar · RC · DL · Farmer ID'],
+            ['OTHER_IDS', 'Jan Aadhaar · RC · DL · Other IDs'],
           ] as Array<[ServiceTab, string]>
         ).map(([key, label]) => (
           <button
@@ -667,7 +667,7 @@ export const GovDocumentServices: React.FC<GovDocumentServicesProps> = ({ onImpo
             </div>
           )}
 
-          {/* 5. OTHER OFFICIAL IDs (JAN AADHAAR, RC, DL, FARMER ID, OTHER) */}
+          {/* 5. OTHER OFFICIAL IDs (JAN AADHAAR, RC, DL, OTHER) */}
           {activeService === 'OTHER_IDS' && (
             <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-5">
               <div className="border-b border-slate-200 pb-3">
@@ -675,12 +675,12 @@ export const GovDocumentServices: React.FC<GovDocumentServicesProps> = ({ onImpo
                   Other Official ID Cards → Direct PVC Auto-Crop Import
                 </h3>
                 <p className="text-xs text-slate-600 mt-1">
-                  Import downloaded official Jan Aadhaar, Vehicle RC, Driving Licence (DL), Farmer ID, or any other ID card PDF/image directly into the PVC Auto-Crop Studio.
+                  Import downloaded official Jan Aadhaar, Vehicle RC, Driving Licence (DL), or any other ID card PDF/image directly into the PVC Auto-Crop Studio.
                 </p>
               </div>
 
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs font-semibold">
-                {(['JAN_AADHAAR', 'RC', 'DL', 'FARMER_ID', 'OTHER_ID'] as PvcDocumentType[]).map((dt) => (
+                {(['JAN_AADHAAR', 'RC', 'DL', 'OTHER_ID'] as PvcDocumentType[]).map((dt) => (
                   <button
                     key={dt}
                     type="button"

@@ -1,6 +1,6 @@
 import React from 'react';
 
-export type AppView = 'COUNTER' | 'WA_SCANNER' | 'FARMER_PDF' | 'ID_CARD_STUDIO' | 'DESK_QR' | 'ADMIN';
+export type AppView = 'COUNTER' | 'WA_SCANNER' | 'ID_CARD_STUDIO' | 'DESK_QR' | 'ADMIN';
 
 interface HeaderProps {
   activeView: AppView;
@@ -50,17 +50,6 @@ export const Header: React.FC<HeaderProps> = ({
             }`}
           >
             WhatsApp Scanner
-          </button>
-          <button
-            type="button"
-            onClick={() => onNavigate('FARMER_PDF')}
-            className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors cursor-pointer ${
-              activeView === 'FARMER_PDF'
-                ? 'border-saffron text-royalblue font-semibold'
-                : 'border-transparent hover:text-royalblue'
-            }`}
-          >
-            Farmer ID PDF
           </button>
           {idCardMenuEnabled && (
             <button
@@ -134,13 +123,6 @@ export const Header: React.FC<HeaderProps> = ({
           className={`whitespace-nowrap shrink-0 ${activeView === 'WA_SCANNER' ? 'text-saffron font-semibold' : ''}`}
         >
           WA Scanner
-        </button>
-        <button
-          type="button"
-          onClick={() => onNavigate('FARMER_PDF')}
-          className={`whitespace-nowrap shrink-0 ${activeView === 'FARMER_PDF' ? 'text-saffron font-semibold' : ''}`}
-        >
-          Farmer PDF
         </button>
         {idCardMenuEnabled && (
           <button

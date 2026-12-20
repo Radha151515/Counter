@@ -5,7 +5,6 @@ import { CounterQrPosterPage } from './pages/CounterQrPosterPage';
 import { AdminDashboardPage } from './pages/AdminDashboardPage';
 import { WhatsAppDocumentScanner } from './components/WhatsAppDocumentScanner';
 import { UniversalIdCardStudio } from './components/UniversalIdCardStudio';
-import { FarmerIdPdfExtractor } from './components/FarmerIdPdfExtractor';
 import type { ActiveCustomerOrderSession } from './types';
 
 export default function App() {
@@ -60,24 +59,9 @@ export default function App() {
             }}
           />
         )}
-        {activeView === 'FARMER_PDF' && (
-          <FarmerIdPdfExtractor
-            isAdmin={false}
-            onOrderCreated={(session) => {
-              setCustomerSession(session);
-              setActiveView('COUNTER');
-            }}
-          />
-        )}
         {activeView === 'ID_CARD_STUDIO' && (
           idCardMenuEnabled ? (
-            <UniversalIdCardStudio
-              isAdmin={false}
-              onOrderCreated={(session) => {
-                setCustomerSession(session);
-                setActiveView('COUNTER');
-              }}
-            />
+            <UniversalIdCardStudio isAdmin={false} />
           ) : (
             <div className="max-w-lg mx-auto px-4 py-16 text-center space-y-3">
               <h2 className="text-lg font-bold text-royalblue">Admin Authorization Required</h2>

@@ -1082,7 +1082,7 @@ export const AadhaarPvcStudio: React.FC<AadhaarPvcStudioProps> = ({
             Universal PVC Card Studio / यूनिवर्सल पीवीसी कार्ड स्टूडियो
           </h2>
           <p className="text-xs sm:text-sm text-slate-600">
-            Aadhaar, PAN, Jan Aadhaar, Ayushman, ABHA, Voter ID, RC, DL व Farmer ID को {activeCardW} × {activeCardH} mm Landscape में 1-Click Auto Crop, Perspective Alignment व High-Quality 300 DPI JPG/PDF तैयार करें।
+            Aadhaar, PAN, Jan Aadhaar, Ayushman, ABHA, Voter ID, RC व DL को {activeCardW} × {activeCardH} mm Landscape में 1-Click Auto Crop, Perspective Alignment व High-Quality 300 DPI JPG/PDF तैयार करें।
           </p>
         </div>
 

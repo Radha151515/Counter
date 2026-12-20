@@ -21,7 +21,6 @@ export type IdCardCategory =
   | 'COACHING_STUDENT'
   | 'COACHING_FACULTY'
   | 'GOVT_EMPLOYEE'
-  | 'FARMER_ID'
   | 'BUSINESS_EMPLOYEE'
   | 'CUSTOM';
 
@@ -176,7 +175,6 @@ export const RESTRICTED_CATEGORIES: IdCardCategory[] = [
   'CSC_VLE',
   'SBI_BC',
   'GOVT_EMPLOYEE',
-  'FARMER_ID',
 ];
 
 export function isRestrictedCategory(category: IdCardCategory): boolean {
@@ -184,7 +182,7 @@ export function isRestrictedCategory(category: IdCardCategory): boolean {
 }
 
 // ============================================================================
-// 10 TEMPLATE PRESETS (NO FABRICATED LOGOS, SEALS, OR GOVT AUTHORIZATION)
+// 9 TEMPLATE PRESETS (NO FABRICATED LOGOS, SEALS, OR GOVT AUTHORIZATION)
 // ============================================================================
 export const ID_CARD_TEMPLATES: IdCardTemplateMeta[] = [
   {
@@ -501,52 +499,6 @@ export const ID_CARD_TEMPLATES: IdCardTemplateMeta[] = [
       showFooterBand: true,
       fontFamily: 'NOTO_DEVANAGARI',
       photoShape: 'RECT',
-      watermarkText: 'SAMPLE · NOT OFFICIAL',
-      isSample: true,
-    },
-  },
-  {
-    id: 'FARMER_ID',
-    name: 'Farmer ID Card',
-    hindiName: 'किसान पहचान पत्र',
-    group: 'GOVT_WORK',
-    restricted: true,
-    defaultOrientation: 'LANDSCAPE',
-    disclaimer:
-      'Template for user-supplied authorized farmer ID details or FPO/cooperative membership cards. Do not fabricate official registry credentials.',
-    defaultFields: {
-      organizationName: 'किसान उत्पादक संगठन / FPO Name',
-      cardSubtitle: 'Farmer Membership Card (Template)',
-      holderName: 'हरपाल जाट / Harpal Jat',
-      fatherName: 'बद्रीप्रसाद जाट',
-      dob: '12/06/1978',
-      designation: 'Member / किसान सदस्य',
-      idNumber: 'SAMPLE-FRM-000',
-      mobile: '0000000000',
-      validity: 'Dec 2028',
-      address: 'Gram Panchayat, Tehsil, District, Rajasthan',
-      qrPayload: 'SAMPLE FARMER CARD | NOT OFFICIAL',
-      barcodeValue: 'SAMPLEFRM0',
-      backHeading: 'सदस्यता विवरण / Details',
-      backTerms:
-        '1. यह कार्ड उपयोगकर्ता द्वारा दिए गए अधिकृत डेटा के लिए है।\n2. Replace sample details with verified FPO/cooperative records.\n3. Return if found to the issuing society office.',
-      backContact: 'Society Office: Enter Contact Number',
-      signatureLabel: 'Secretary / Authority',
-      stampLabel: 'Society Stamp',
-    },
-    defaultStyle: {
-      backgroundColor: '#FFFFFF',
-      backgroundSecondary: '#F0FDF4',
-      useGradientBg: true,
-      headerColor: '#166534',
-      headerTextColor: '#FFFFFF',
-      accentColor: '#EA580C',
-      borderColor: '#166534',
-      showBorder: true,
-      showHeaderBand: true,
-      showFooterBand: true,
-      fontFamily: 'NOTO_DEVANAGARI',
-      photoShape: 'ROUNDED',
       watermarkText: 'SAMPLE · NOT OFFICIAL',
       isSample: true,
     },

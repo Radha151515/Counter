@@ -749,7 +749,7 @@ export const PrinterDiagnosticsPanel: React.FC<PrinterDiagnosticsPanelProps> = (
             <div>
               <h3 className="text-sm font-bold text-royalblue">Printer 1: Epson EcoTank L8050 (PVC Cards &amp; Passport Photos)</h3>
               <p className="text-slate-500 mt-0.5">
-                Handles CR80 86×54 mm PVC ID Cards (Aadhaar, PAN, Jan Aadhaar, RC/DL/Farmer ID) and 4×6 Passport Photo sheets.
+                Handles CR80 86×54 mm PVC ID Cards (Aadhaar, PAN, Jan Aadhaar, RC/DL) and 4×6 Passport Photo sheets.
               </p>
             </div>
             <span className="font-mono text-[11px] font-bold text-saffron shrink-0">86×54 · 4×6</span>

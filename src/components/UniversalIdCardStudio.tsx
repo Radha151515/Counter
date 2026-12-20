@@ -55,27 +55,21 @@ import {
   sanitizeFilename,
   triggerBlobDownload,
 } from '../lib/idCardEngine';
-import type { ActiveCustomerOrderSession, IdCardSavedRecord } from '../types';
-import { FarmerIdPdfExtractor } from './FarmerIdPdfExtractor';
+import type { IdCardSavedRecord } from '../types';
 
 interface UniversalIdCardStudioProps {
   isAdmin?: boolean;
   adminToken?: string;
   epsonPrinterName?: string;
-  brotherPrinterName?: string;
   agentOnline?: boolean;
   epsonOnline?: boolean;
-  brotherOnline?: boolean;
   trayVerified?: boolean;
-  pricePerSheetPaise?: number;
   customerMenuEnabled?: boolean;
   onCustomerMenuToggle?: (enabled: boolean) => void;
-  onOrderCreated?: (session: ActiveCustomerOrderSession) => void;
   onRefreshDashboard?: () => void;
 }
 
 type LeftPanelTab = 'DETAILS' | 'MEDIA' | 'DESIGN' | 'LAYERS' | 'BATCH';
-type StudioMode = 'DESIGNER' | 'FARMER_PDF';
 
 const INITIAL_TEMPLATE = getTemplateById('CSC_VLE');
 
@@ -111,18 +105,13 @@ export const UniversalIdCardStudio: React.FC<UniversalIdCardStudioProps> = ({
   isAdmin = false,
   adminToken = '',
   epsonPrinterName = 'EPSON L8050 Series',
-  brotherPrinterName = 'Brother DCP-B7640DWB',
   agentOnline = false,
   epsonOnline = false,
-  brotherOnline = false,
   trayVerified = false,
-  pricePerSheetPaise = 1000,
   customerMenuEnabled = false,
   onCustomerMenuToggle,
-  onOrderCreated,
   onRefreshDashboard,
 }) => {
-  const [studioMode, setStudioMode] = useState<StudioMode>('DESIGNER');
   const [category, setCategory] = useState<IdCardCategory>(INITIAL_TEMPLATE.id);
   const [orientation, setOrientation] = useState<IdCardOrientation>(INITIAL_TEMPLATE.defaultOrientation);
   const [activeSide, setActiveSide] = useState<IdCardSide>('FRONT');
@@ -844,64 +833,8 @@ export const UniversalIdCardStudio: React.FC<UniversalIdCardStudioProps> = ({
   const aspectRatioCss = orientation === 'LANDSCAPE' ? '86 / 54' : '54 / 86';
   const stageMaxWidth = orientation === 'LANDSCAPE' ? Math.round(640 * zoom) : Math.round(390 * zoom);
 
-  if (studioMode === 'FARMER_PDF') {
-    return (
-      <div className="space-y-3">
-        <div className="max-w-[1400px] mx-auto px-4 sm:px-6 pt-4">
-          <div className="inline-flex p-1 bg-slate-200/70 rounded-lg text-xs font-semibold">
-            <button
-              type="button"
-              onClick={() => setStudioMode('DESIGNER')}
-              className="px-3.5 py-1.5 rounded-md text-slate-600 hover:text-slate-900 cursor-pointer whitespace-nowrap"
-            >
-              ID Card Designer (10 Templates)
-            </button>
-            <button
-              type="button"
-              onClick={() => setStudioMode('FARMER_PDF')}
-              className="px-3.5 py-1.5 rounded-md bg-white text-royalblue shadow-xs cursor-pointer whitespace-nowrap"
-            >
-              Farmer ID PDF to Card
-            </button>
-          </div>
-        </div>
-        <FarmerIdPdfExtractor
-          isAdmin={isAdmin}
-          adminToken={adminToken}
-          epsonPrinterName={epsonPrinterName}
-          brotherPrinterName={brotherPrinterName}
-          agentOnline={agentOnline}
-          epsonOnline={epsonOnline}
-          brotherOnline={brotherOnline}
-          trayVerified={trayVerified}
-          pricePerSheetPaise={pricePerSheetPaise}
-          onOrderCreated={onOrderCreated}
-          onRefreshDashboard={onRefreshDashboard}
-        />
-      </div>
-    );
-  }
-
   return (
     <div className="max-w-[1440px] mx-auto px-4 sm:px-6 py-5 space-y-5">
-      {/* Studio Mode Switch */}
-      <div className="inline-flex p-1 bg-slate-200/70 rounded-lg text-xs font-semibold">
-        <button
-          type="button"
-          onClick={() => setStudioMode('DESIGNER')}
-          className="px-3.5 py-1.5 rounded-md bg-white text-royalblue shadow-xs cursor-pointer whitespace-nowrap"
-        >
-          ID Card Designer (10 Templates)
-        </button>
-        <button
-          type="button"
-          onClick={() => setStudioMode('FARMER_PDF')}
-          className="px-3.5 py-1.5 rounded-md text-slate-600 hover:text-slate-900 cursor-pointer whitespace-nowrap"
-        >
-          Farmer ID PDF to Card
-        </button>
-      </div>
-
       {/* Studio Header Bar */}
       <div className="bg-white border border-slate-200 rounded-xl px-5 py-4 flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">
         <div>
@@ -965,7 +898,7 @@ export const UniversalIdCardStudio: React.FC<UniversalIdCardStudioProps> = ({
         </div>
       </div>
 
-      {/* Category / Template Strip (All 10 Templates) */}
+      {/* Category / Template Strip (All 9 Templates) */}
       <div className="bg-white border border-slate-200 rounded-xl p-3">
         <div className="flex items-center justify-between gap-2 mb-2 px-1">
           <span className="text-xs font-semibold text-slate-700">
@@ -999,7 +932,7 @@ export const UniversalIdCardStudio: React.FC<UniversalIdCardStudioProps> = ({
         </div>
       </div>
 
-      {/* Authorization Notice for CSC / SBI BC / Govt / Farmer Templates */}
+      {/* Authorization Notice for CSC / SBI BC / Govt Templates */}
       {restricted && (
         <div className="bg-amber-50 border border-amber-300 rounded-xl px-4 py-3 flex flex-col md:flex-row md:items-center md:justify-between gap-3">
           <div className="flex items-start gap-2.5 text-xs text-amber-950">

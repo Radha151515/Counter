@@ -832,12 +832,9 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
           isAdmin
           adminToken={adminToken}
           epsonPrinterName={dashboard?.settings.pvc_printer_name || 'EPSON L8050 Series'}
-          brotherPrinterName={dashboard?.settings.selected_printer_name || 'Brother DCP-B7640DWB'}
           agentOnline={Boolean(agent?.online)}
           epsonOnline={Boolean(agent?.pvc_printer_online)}
-          brotherOnline={Boolean(agent?.printer_online)}
           trayVerified={Boolean(dashboard?.settings.pvc_tray_verified)}
-          pricePerSheetPaise={dashboard?.settings.price_per_sheet_paise ?? 1000}
           customerMenuEnabled={Boolean(dashboard?.settings.id_card_customer_enabled)}
           onCustomerMenuToggle={(enabled) => onIdCardMenuChanged?.(enabled)}
           onRefreshDashboard={() => void fetchDashboard(adminToken)}

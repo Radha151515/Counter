@@ -1689,7 +1689,7 @@ app.get('/api/admin/pvc-print/jobs', requireAdminAuth, (_req, res) => {
   });
 });
 
-app.post('/api/admin/pvc-print/dispatch', requireAdminAuth, upload.single('card_pdf'), async (req: AdminAuthedRequest, res) => {
+app.post('/api/admin/pvc-print/dispatch', requireAdminAuth, upload.single('card_pdf'), (req: AdminAuthedRequest, res) => {
   const adminName = req.adminName || 'AVIRAJ Admin';
   const file = req.file;
   if (!file) {
@@ -1719,25 +1719,6 @@ app.post('/api/admin/pvc-print/dispatch', requireAdminAuth, upload.single('card_
     }
 
     const docType = String(b.doc_type || 'AADHAAR').toUpperCase().replace(/[^A-Z0-9_]/g, '').slice(0, 32) || 'AADHAAR';
-
-    // Strict CR80 guard for Farmer ID PVC jobs — block accidental A4 or Letter fallback
-    if (docType.startsWith('FARMER_ID')) {
-      const checkPdf = await PDFDocument.load(file.buffer, { ignoreEncryption: false });
-      if (checkPdf.getPageCount() < 1) {
-        res.status(400).json({ error: 'EMPTY_PVC_PDF_NOT_ALLOWED' });
-        return;
-      }
-      const { width: pw, height: ph } = checkPdf.getPage(0).getSize();
-      const isCr80Land = Math.abs(pw - 243.78) <= 8 && Math.abs(ph - 153.07) <= 8;
-      const isCr80Port = Math.abs(pw - 153.07) <= 8 && Math.abs(ph - 243.78) <= 8;
-      if (!isCr80Land && !isCr80Port) {
-        res.status(400).json({
-          error: `STRICT_CR80_PVC_REQUIRED: Received ${Math.round(pw)}x${Math.round(ph)} pt instead of CR80 (244x153 pt). A4/Letter fallback is blocked for PVC jobs.`,
-        });
-        return;
-      }
-    }
-
     const sessionGroupId = String(b.session_group_id || crypto.randomUUID()).slice(0, 64);
     const idempotencyKey = String(b.idempotency_key || '').trim().slice(0, 80);
     if (!idempotencyKey) {
@@ -3768,7 +3749,6 @@ const ALLOWED_ID_CARD_CATEGORIES = new Set([
   'COACHING_STUDENT',
   'COACHING_FACULTY',
   'GOVT_EMPLOYEE',
-  'FARMER_ID',
   'BUSINESS_EMPLOYEE',
   'CUSTOM',
 ]);
@@ -3776,7 +3756,6 @@ const RESTRICTED_ID_CARD_CATEGORIES = new Set([
   'CSC_VLE',
   'SBI_BC',
   'GOVT_EMPLOYEE',
-  'FARMER_ID',
 ]);
 
 function maskCardNumber(raw: string): string {
