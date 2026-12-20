@@ -75,6 +75,27 @@ ensureColumn('agent_heartbeats', 'event_log_monitor_active', 'INTEGER NOT NULL D
 // Additive column on counter_settings: Admin authorization toggle for customer-facing Universal ID Card Maker
 ensureColumn('counter_settings', 'id_card_customer_enabled', 'INTEGER NOT NULL DEFAULT 0');
 
+// Additive columns on accounting_entries for strict payment verification, physical PVC confirmation, and legacy audit review
+ensureColumn('accounting_entries', 'payment_verification_status', "TEXT NOT NULL DEFAULT 'LEGACY_REVIEW'");
+ensureColumn('accounting_entries', 'payment_verified_at', 'TEXT');
+ensureColumn('accounting_entries', 'payment_verified_by', 'TEXT');
+ensureColumn('accounting_entries', 'physical_confirmed', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('accounting_entries', 'physical_confirmed_at', 'TEXT');
+ensureColumn('accounting_entries', 'physical_confirmed_by', 'TEXT');
+ensureColumn('accounting_entries', 'needs_admin_review', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('accounting_entries', 'review_reason', 'TEXT');
+
+// Additive columns on universal_spooler_jobs for strict payment verification and admin review tracking
+ensureColumn('universal_spooler_jobs', 'payment_verification_status', "TEXT NOT NULL DEFAULT 'UNPAID'");
+ensureColumn('universal_spooler_jobs', 'payment_verified_at', 'TEXT');
+ensureColumn('universal_spooler_jobs', 'payment_verified_by', 'TEXT');
+ensureColumn('universal_spooler_jobs', 'needs_admin_review', 'INTEGER NOT NULL DEFAULT 0');
+ensureColumn('universal_spooler_jobs', 'review_reason', 'TEXT');
+
+// Additive columns on important_document_print_links so print counts increment only on confirmed completion
+ensureColumn('important_document_print_links', 'print_status', "TEXT NOT NULL DEFAULT 'QUEUED'");
+ensureColumn('important_document_print_links', 'counted_in_doc_stats', 'INTEGER NOT NULL DEFAULT 0');
+
 // Isolated private records table for Universal ID Card Generator Studio outputs
 db.exec(`
   CREATE TABLE IF NOT EXISTS id_card_records (
@@ -334,6 +355,8 @@ export interface ImportantDocumentPrintLinkRow {
   actual_sheets_used: number;
   service_type: string;
   accounting_dedupe_key: string;
+  print_status: string;
+  counted_in_doc_stats: number;
   created_by_admin: string;
   created_at: string;
 }
@@ -353,6 +376,14 @@ export type AccountingVerificationLevel =
   | 'SPOOLED'
   | 'PRINTER_REPORTED'
   | 'CONFIRMED_MANUAL';
+
+export type PaymentVerificationStatus =
+  | 'UNPAID'
+  | 'PENDING_VERIFICATION'
+  | 'CASH_CONFIRMED'
+  | 'UPI_VERIFIED'
+  | 'INTERNAL_TEST'
+  | 'LEGACY_REVIEW';
 
 export interface AccountingRatesRow {
   id: number;
@@ -389,6 +420,14 @@ export interface AccountingEntryRow {
   rate_paise: number;
   amount_paise: number;
   payment_mode: 'CASH' | 'UPI_QR' | 'UNPAID' | 'INTERNAL_TEST';
+  payment_verification_status: PaymentVerificationStatus;
+  payment_verified_at: string | null;
+  payment_verified_by: string | null;
+  physical_confirmed: number;
+  physical_confirmed_at: string | null;
+  physical_confirmed_by: string | null;
+  needs_admin_review: number;
+  review_reason: string | null;
   print_status:
     | 'QUEUED'
     | 'DISPATCHED'
@@ -465,6 +504,11 @@ export interface UniversalSpoolerJobRow {
   estimated_amount_paise: number;
   recorded_amount_paise: number;
   payment_mode: 'CASH' | 'UPI_QR' | 'UNPAID' | 'INTERNAL_TEST';
+  payment_verification_status: PaymentVerificationStatus;
+  payment_verified_at: string | null;
+  payment_verified_by: string | null;
+  needs_admin_review: number;
+  review_reason: string | null;
   capture_source: 'SPOOLER_POLL' | 'WINDOWS_EVENT_LOG' | 'BOTH';
   status_message: string;
   notes: string;

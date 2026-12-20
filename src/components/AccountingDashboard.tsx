@@ -156,7 +156,9 @@ export default function AccountingDashboard({
   const [pcSets, setPcSets] = useState<string>('1');
   const [pcSingleRate, setPcSingleRate] = useState<string>('2');
   const [pcDoubleRate, setPcDoubleRate] = useState<string>('3');
-  const [pcPaymentMode, setPcPaymentMode] = useState<'CASH' | 'UPI_QR'>('CASH');
+  const [pcPaymentMode, setPcPaymentMode] = useState<'CASH' | 'UPI_QR' | 'UNPAID'>('CASH');
+  const [pcCashConfirmed, setPcCashConfirmed] = useState<boolean>(false);
+  const [pcUpiVerified, setPcUpiVerified] = useState<boolean>(false);
   const [pcHardwareReconciled, setPcHardwareReconciled] = useState<boolean>(false);
   const [pcNotes, setPcNotes] = useState<string>('');
   const [pcSaving, setPcSaving] = useState<boolean>(false);
@@ -170,7 +172,9 @@ export default function AccountingDashboard({
   const [manPages, setManPages] = useState<string>('1');
   const [manCopies, setManCopies] = useState<string>('1');
   const [manRate, setManRate] = useState<string>('30');
-  const [manPayment, setManPayment] = useState<'CASH' | 'UPI_QR'>('CASH');
+  const [manPayment, setManPayment] = useState<'CASH' | 'UPI_QR' | 'UNPAID'>('CASH');
+  const [manCashConfirmed, setManCashConfirmed] = useState<boolean>(false);
+  const [manUpiVerified, setManUpiVerified] = useState<boolean>(false);
   const [manNotes, setManNotes] = useState<string>('');
 
   // Manual Machine Odometer Modal (Opening / Closing Counter)
@@ -184,15 +188,26 @@ export default function AccountingDashboard({
   // Audit-Logged Correction Modal
   const [correctingEntry, setCorrectingEntry] = useState<AccountingEntry | null>(null);
   const [corrPayment, setCorrPayment] = useState<'CASH' | 'UPI_QR' | 'UNPAID'>('CASH');
+  const [corrCashConfirmed, setCorrCashConfirmed] = useState<boolean>(false);
+  const [corrUpiVerified, setCorrUpiVerified] = useState<boolean>(false);
   const [corrAmount, setCorrAmount] = useState<string>('');
   const [corrCopies, setCorrCopies] = useState<string>('');
   const [corrPages, setCorrPages] = useState<string>('');
   const [corrReason, setCorrReason] = useState<string>('');
 
+  // Explicit Payment Verification Modal
+  const [verifyingEntry, setVerifyingEntry] = useState<AccountingEntry | null>(null);
+  const [verPayment, setVerPayment] = useState<'CASH' | 'UPI_QR' | 'UNPAID' | 'INTERNAL_TEST'>('CASH');
+  const [verCashConfirmed, setVerCashConfirmed] = useState<boolean>(false);
+  const [verUpiVerified, setVerUpiVerified] = useState<boolean>(false);
+  const [verRefNote, setVerRefNote] = useState<string>('');
+
   // Universal Monitor External Job Payment / Category Modal
   const [monitorFeedFilter, setMonitorFeedFilter] = useState<'ALL' | 'FAILED_CANCELLED'>('ALL');
   const [editingExternalJob, setEditingExternalJob] = useState<UniversalSpoolerJob | null>(null);
   const [extPayment, setExtPayment] = useState<'CASH' | 'UPI_QR' | 'UNPAID' | 'INTERNAL_TEST'>('CASH');
+  const [extCashConfirmed, setExtCashConfirmed] = useState<boolean>(false);
+  const [extUpiVerified, setExtUpiVerified] = useState<boolean>(false);
   const [extAmount, setExtAmount] = useState<string>('');
   const [extCategory, setExtCategory] = useState<UniversalPrintCategory>('A4_DOCUMENT');
   const [extNotes, setExtNotes] = useState<string>('');
@@ -384,6 +399,8 @@ export default function AccountingDashboard({
           single_rate_rupees: Number(pcSingleRate) || 0,
           double_rate_rupees: Number(pcDoubleRate) || 0,
           payment_mode: pcPaymentMode,
+          cash_confirmed: pcPaymentMode === 'CASH' && pcCashConfirmed,
+          upi_verified: pcPaymentMode === 'UPI_QR' && pcUpiVerified,
           hardware_reconciled: pcHardwareReconciled,
           notes: pcNotes,
           idempotency_key: idemKey,
@@ -395,13 +412,25 @@ export default function AccountingDashboard({
       }
       const json = await resp.json();
       if (!resp.ok) throw new Error(json.error || 'Failed to save photocopy entry');
+      const statusLabel =
+        pcPaymentMode === 'UNPAID'
+          ? 'Unpaid'
+          : pcPaymentMode === 'CASH'
+            ? pcCashConfirmed
+              ? 'Cash Confirmed'
+              : 'Cash Pending Confirmation'
+            : pcUpiVerified
+              ? 'UPI Verified'
+              : 'UPI Pending Verification';
       setPcSinglePages('1');
       setPcDoublePages('0');
       setPcSets('1');
       setPcNotes('');
+      setPcCashConfirmed(false);
+      setPcUpiVerified(false);
       setPcHardwareReconciled(false);
       showNotice(
-        `Photocopy saved! ${pcCalc.totalPages} pages (${pcCalc.totalSheets} A4 sheets) — ₹${pcCalc.totalRupees.toFixed(2)} (${pcPaymentMode === 'UPI_QR' ? 'UPI' : 'Cash'}).`,
+        `Photocopy saved! ${pcCalc.totalPages} pages (${pcCalc.totalSheets} A4 sheets) — ₹${pcCalc.totalRupees.toFixed(2)} (${statusLabel}).`,
       );
       await loadOverview();
       onRefreshMainDashboard?.();
@@ -471,6 +500,8 @@ export default function AccountingDashboard({
           copies: Math.max(1, Number(manCopies) || 1),
           rate_rupees: Math.max(0, Number(manRate) || 0),
           payment_mode: manPayment,
+          cash_confirmed: manPayment === 'CASH' && manCashConfirmed,
+          upi_verified: manPayment === 'UPI_QR' && manUpiVerified,
           notes: manNotes,
         }),
       });
@@ -481,6 +512,8 @@ export default function AccountingDashboard({
       const json = await resp.json();
       if (!resp.ok) throw new Error(json.error || 'Failed to save entry');
       setShowManualModal(false);
+      setManCashConfirmed(false);
+      setManUpiVerified(false);
       setManNotes('');
       showNotice(`Walk-in entry saved (${json.entry?.entry_code}).`);
       await loadOverview();
@@ -532,6 +565,8 @@ export default function AccountingDashboard({
   const openCorrectionModal = (entry: AccountingEntry) => {
     setCorrectingEntry(entry);
     setCorrPayment(entry.payment_mode === 'UPI_QR' ? 'UPI_QR' : entry.payment_mode === 'UNPAID' ? 'UNPAID' : 'CASH');
+    setCorrCashConfirmed(entry.payment_verification_status === 'CASH_CONFIRMED');
+    setCorrUpiVerified(entry.payment_verification_status === 'UPI_VERIFIED');
     setCorrAmount(String((entry.amount_paise / 100).toFixed(2)));
     setCorrCopies(String(entry.copies));
     setCorrPages(String(entry.pages_per_copy));
@@ -556,6 +591,8 @@ export default function AccountingDashboard({
         },
         body: JSON.stringify({
           payment_mode: corrPayment,
+          cash_confirmed: corrPayment === 'CASH' && corrCashConfirmed,
+          upi_verified: corrPayment === 'UPI_QR' && corrUpiVerified,
           amount_rupees: Number(corrAmount),
           copies: Number(corrCopies),
           pages_per_copy: Number(corrPages),
@@ -579,9 +616,55 @@ export default function AccountingDashboard({
     }
   };
 
+  const openVerifyPaymentModal = (entry: AccountingEntry) => {
+    setVerifyingEntry(entry);
+    setVerPayment(entry.payment_mode === 'INTERNAL_TEST' ? 'INTERNAL_TEST' : entry.payment_mode === 'UPI_QR' ? 'UPI_QR' : entry.payment_mode === 'UNPAID' ? 'UNPAID' : 'CASH');
+    setVerCashConfirmed(entry.payment_verification_status === 'CASH_CONFIRMED');
+    setVerUpiVerified(entry.payment_verification_status === 'UPI_VERIFIED');
+    setVerRefNote('');
+  };
+
+  const handleVerifyPayment = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!verifyingEntry) return;
+    setBusyMsg('Recording payment verification...');
+    setErrorMsg(null);
+    try {
+      const resp = await fetch(`/api/admin/accounting/entries/${verifyingEntry.id}/verify-payment`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          payment_mode: verPayment,
+          cash_confirmed: verPayment === 'CASH' && verCashConfirmed,
+          upi_verified: verPayment === 'UPI_QR' && verUpiVerified,
+          reference_note: verRefNote.trim(),
+        }),
+      });
+      if (resp.status === 401) {
+        onAuthExpired();
+        return;
+      }
+      const json = await resp.json();
+      if (!resp.ok) throw new Error(json.error || 'Payment verification failed');
+      setVerifyingEntry(null);
+      showNotice(`Payment verification updated for ${verifyingEntry.entry_code}.`);
+      await loadOverview();
+      onRefreshMainDashboard?.();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Payment verification failed');
+    } finally {
+      setBusyMsg(null);
+    }
+  };
+
   const openExternalJobModal = (job: UniversalSpoolerJob) => {
     setEditingExternalJob(job);
-    setExtPayment(job.payment_mode === 'UNPAID' ? 'CASH' : job.payment_mode);
+    setExtPayment(job.payment_mode);
+    setExtCashConfirmed(job.payment_verification_status === 'CASH_CONFIRMED');
+    setExtUpiVerified(job.payment_verification_status === 'UPI_VERIFIED');
     const defaultPaise = job.recorded_amount_paise > 0 ? job.recorded_amount_paise : job.estimated_amount_paise;
     setExtAmount((defaultPaise / 100).toFixed(2));
     setExtCategory(job.classification_category);
@@ -602,6 +685,8 @@ export default function AccountingDashboard({
         },
         body: JSON.stringify({
           payment_mode: extPayment,
+          cash_confirmed: extPayment === 'CASH' && extCashConfirmed,
+          upi_verified: extPayment === 'UPI_QR' && extUpiVerified,
           recorded_amount_rupees: extPayment === 'UNPAID' || extPayment === 'INTERNAL_TEST' ? 0 : Number(extAmount),
           classification_category: extCategory,
           notes: extNotes.trim(),
@@ -877,45 +962,140 @@ export default function AccountingDashboard({
       {/* ================================================================= */}
       {subTab === 'SUMMARY' && summary && brother && epson && verif && (
         <div className="space-y-5">
-          {/* 10 Live KPI Counters */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+          {/* Output Volume KPI Counters */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
             {[
-              { label: 'Total Print Jobs', hi: 'कुल प्रिंट जॉब्स', val: summary.total_print_jobs, accent: 'border-l-[#1E3A8A]' },
+              { label: 'Successful Print Jobs', hi: 'सफल प्रिंट जॉब्स', val: summary.successful_print_jobs, sub: `Total incl. non-failed: ${summary.total_print_jobs}`, accent: 'border-l-emerald-600' },
               { label: 'Total Printed Pages', hi: 'कुल प्रिंट पेज', val: summary.total_printed_pages, accent: 'border-l-[#1E3A8A]' },
               { label: 'Total A4 Sheets', hi: 'कुल A4 शीट', val: summary.total_a4_sheets, accent: 'border-l-blue-500' },
-              { label: 'Photocopy Pages', hi: 'फोटोकॉपी पेज', val: summary.total_photocopy_pages, accent: 'border-l-[#FF6B00]' },
-              { label: 'Photocopy Sheets', hi: 'फोटोकॉपी शीट', val: summary.total_photocopy_sheets, accent: 'border-l-amber-500' },
-              { label: 'Passport Photos', hi: 'पासपोर्ट फोटो', val: summary.total_passport_photos, accent: 'border-l-emerald-600' },
-              { label: 'Total PVC Cards', hi: 'कुल PVC कार्ड', val: summary.total_pvc_cards, accent: 'border-l-indigo-600' },
-              { label: '4×6 Photo Sheets', hi: '4×6 फोटो शीट', val: summary.total_photo_4x6_sheets, accent: 'border-l-teal-600' },
+              { label: 'Photocopy Pages / Sht', hi: 'फोटोकॉपी पेज / शीट', val: `${summary.total_photocopy_pages} / ${summary.total_photocopy_sheets}`, accent: 'border-l-[#FF6B00]' },
+              { label: 'Passport / 4×6 Sheets', hi: 'पासपोर्ट / 4×6 शीट', val: `${summary.total_passport_photos} / ${summary.total_photo_4x6_sheets}`, accent: 'border-l-teal-600' },
+              { label: 'Confirmed PVC Cards', hi: 'कुल PVC कार्ड', val: summary.total_pvc_cards, accent: 'border-l-indigo-600' },
+            ].map((k) => (
+              <div
+                key={k.label}
+                className={`bg-white border border-slate-200 border-l-4 ${k.accent} rounded-lg p-3 shadow-xs`}
+              >
+                <div className="text-[11px] font-semibold text-slate-600">{k.label}</div>
+                <div className="text-[10px] text-slate-400">{k.hi}</div>
+                <div className="text-lg sm:text-xl font-bold text-slate-900 mt-1 tabular-nums">{k.val}</div>
+                {k.sub && <div className="text-[10px] text-slate-500 mt-0.5 truncate">{k.sub}</div>}
+              </div>
+            ))}
+          </div>
+
+          {/* Audited Job Status & Payment Verification Metrics (9 Required Separate Counters) */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+            {[
               {
-                label: 'Failed / Cancelled',
-                hi: 'विफल / रद्द प्रिंट',
-                val: summary.total_failed_print_jobs,
-                sub: summary.total_cancelled_print_jobs
-                  ? `Cancelled: ${summary.total_cancelled_print_jobs}`
-                  : 'Tracked separately',
-                accent: 'border-l-red-500',
+                label: 'Total Pending Jobs',
+                hi: 'लंबित प्रिंट जॉब्स',
+                val: summary.total_pending_jobs,
+                sub: 'Queued / Dispatched / Spooler',
+                accent: 'border-l-amber-500 bg-amber-50/30',
               },
               {
-                label: 'Total Revenue',
-                hi: 'कुल प्रिंटिंग आय',
+                label: 'Pending Physical Confirm',
+                hi: 'भौतिक पुष्टि लंबित',
+                val: summary.pending_physical_confirmation_jobs,
+                sub: 'PVC / Spooler not confirmed',
+                accent: 'border-l-orange-500 bg-orange-50/30',
+              },
+              {
+                label: 'Failed Jobs',
+                hi: 'विफल जॉब्स',
+                val: summary.total_failed_print_jobs,
+                sub: 'Excluded from revenue',
+                accent: 'border-l-red-500 bg-red-50/30',
+              },
+              {
+                label: 'Cancelled Jobs',
+                hi: 'रद्द जॉब्स',
+                val: summary.total_cancelled_print_jobs,
+                sub: 'Excluded from revenue',
+                accent: 'border-l-slate-500 bg-slate-50/60',
+              },
+              {
+                label: 'Completed Revenue',
+                hi: 'पुष्ट प्रिंटिंग आय',
                 val: formatRupees(summary.total_revenue_paise),
-                sub: `Cash ${formatRupees(summary.cash_collection_paise)} • UPI ${formatRupees(summary.upi_collection_paise)}`,
+                sub: 'Confirmed jobs only',
                 accent: 'border-l-emerald-700 bg-emerald-50/40',
+              },
+              {
+                label: 'Verified Cash Collection',
+                hi: 'सत्यापित नकद संग्रह',
+                val: formatRupees(summary.verified_cash_collection_paise),
+                sub: 'Admin cash confirmed',
+                accent: 'border-l-emerald-600',
+              },
+              {
+                label: 'Verified UPI Collection',
+                hi: 'सत्यापित UPI संग्रह',
+                val: formatRupees(summary.verified_upi_collection_paise),
+                sub: 'Bank credit verified',
+                accent: 'border-l-blue-600',
+              },
+              {
+                label: 'Outstanding Unpaid',
+                hi: 'बकाया राशि (Unpaid)',
+                val: formatRupees(summary.unpaid_paise),
+                sub: 'Not counted as collected',
+                accent: 'border-l-rose-500',
+              },
+              {
+                label: 'Pending Payment Verify',
+                hi: 'भुगतान सत्यापन लंबित',
+                val: formatRupees(summary.pending_payment_verification_paise),
+                sub: `${summary.pending_payment_verification_count} entries / orders`,
+                accent: 'border-l-amber-600',
+              },
+              {
+                label: 'Legacy Review Flagged',
+                hi: 'समीक्षा हेतु पुराने रिकॉर्ड',
+                val: summary.legacy_review_count,
+                sub: summary.legacy_review_count > 0 ? formatRupees(summary.legacy_review_paise) : 'None flagged',
+                accent: summary.legacy_review_count > 0 ? 'border-l-purple-600 bg-purple-50/30' : 'border-l-slate-300',
               },
             ].map((k) => (
               <div
                 key={k.label}
-                className={`bg-white border border-slate-200 border-l-4 ${k.accent} rounded-lg p-3.5 shadow-xs`}
+                className={`bg-white border border-slate-200 border-l-4 ${k.accent} rounded-lg p-3 shadow-xs`}
               >
                 <div className="text-[11px] font-semibold text-slate-600">{k.label}</div>
                 <div className="text-[10px] text-slate-400">{k.hi}</div>
-                <div className="text-xl sm:text-2xl font-bold text-slate-900 mt-1 tabular-nums">{k.val}</div>
-                {k.sub && <div className="text-[10px] text-slate-600 mt-1 truncate">{k.sub}</div>}
+                <div className="text-lg sm:text-xl font-bold text-slate-900 mt-1 tabular-nums">{k.val}</div>
+                {k.sub && <div className="text-[10px] text-slate-600 mt-0.5 truncate">{k.sub}</div>}
               </div>
             ))}
           </div>
+
+          {(summary.legacy_review_count > 0 || summary.advance_verified_payment_paise > 0) && (
+            <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-lg px-4 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600" />
+                <span>
+                  {summary.legacy_review_count > 0 && (
+                    <>
+                      <strong>{summary.legacy_review_count} legacy records ({formatRupees(summary.legacy_review_paise)})</strong> require Admin payment verification review and are excluded from Verified Cash/UPI totals.{' '}
+                    </>
+                  )}
+                  {summary.advance_verified_payment_paise > 0 && (
+                    <>
+                      Advance verified payments for pending/unconfirmed jobs: <strong>{formatRupees(summary.advance_verified_payment_paise)}</strong>.
+                    </>
+                  )}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSubTab('LEDGER')}
+                className="font-bold text-[#1E3A8A] hover:underline cursor-pointer"
+              >
+                Review in Ledger →
+              </button>
+            </div>
+          )}
 
           {/* Channel Separation Strip: AVIRAJ QR & Counter vs External Windows Software */}
           {universal && (
@@ -1065,11 +1245,14 @@ export default function AccountingDashboard({
                   <label className="block text-xs font-semibold text-slate-700 mb-1">
                     Payment / भुगतान
                   </label>
-                  <div className="grid grid-cols-2 gap-1.5">
+                  <div className="grid grid-cols-3 gap-1">
                     <button
                       type="button"
-                      onClick={() => setPcPaymentMode('CASH')}
-                      className={`py-2 rounded-lg text-xs font-bold border cursor-pointer ${
+                      onClick={() => {
+                        setPcPaymentMode('CASH');
+                        setPcUpiVerified(false);
+                      }}
+                      className={`py-2 rounded-lg text-[11px] font-bold border cursor-pointer ${
                         pcPaymentMode === 'CASH'
                           ? 'bg-[#1E3A8A] text-white border-[#1E3A8A]'
                           : 'bg-white text-slate-700 border-slate-300'
@@ -1079,8 +1262,11 @@ export default function AccountingDashboard({
                     </button>
                     <button
                       type="button"
-                      onClick={() => setPcPaymentMode('UPI_QR')}
-                      className={`py-2 rounded-lg text-xs font-bold border cursor-pointer ${
+                      onClick={() => {
+                        setPcPaymentMode('UPI_QR');
+                        setPcCashConfirmed(false);
+                      }}
+                      className={`py-2 rounded-lg text-[11px] font-bold border cursor-pointer ${
                         pcPaymentMode === 'UPI_QR'
                           ? 'bg-[#1E3A8A] text-white border-[#1E3A8A]'
                           : 'bg-white text-slate-700 border-slate-300'
@@ -1088,9 +1274,51 @@ export default function AccountingDashboard({
                     >
                       UPI
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPcPaymentMode('UNPAID');
+                        setPcCashConfirmed(false);
+                        setPcUpiVerified(false);
+                      }}
+                      className={`py-2 rounded-lg text-[11px] font-bold border cursor-pointer ${
+                        pcPaymentMode === 'UNPAID'
+                          ? 'bg-rose-600 text-white border-rose-600'
+                          : 'bg-white text-slate-700 border-slate-300'
+                      }`}
+                    >
+                      UNPAID
+                    </button>
                   </div>
                 </div>
               </div>
+
+              {pcPaymentMode === 'CASH' && (
+                <label className="flex items-start gap-2 text-xs text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-lg p-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={pcCashConfirmed}
+                    onChange={(e) => setPcCashConfirmed(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    <strong>Cash received confirmed</strong> — count in Verified Cash Collection. Leave unchecked to keep as Pending Payment Verification.
+                  </span>
+                </label>
+              )}
+              {pcPaymentMode === 'UPI_QR' && (
+                <label className="flex items-start gap-2 text-xs text-blue-900 bg-blue-50 border border-blue-200 rounded-lg p-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={pcUpiVerified}
+                    onChange={(e) => setPcUpiVerified(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span>
+                    <strong>UPI bank credit verified</strong> (do NOT verify from screenshot alone). Leave unchecked to keep as Pending Payment Verification.
+                  </span>
+                </label>
+              )}
 
               {/* Live Calculation Preview */}
               <div className="bg-slate-50 border border-slate-200 rounded-lg p-3 grid grid-cols-3 gap-2 text-center">
@@ -1735,15 +1963,16 @@ export default function AccountingDashboard({
                                 job.job_status === 'FAILED'
                                   ? 'text-red-600'
                                   : job.job_status === 'CANCELLED'
-                                    ? 'text-amber-700'
+                                    ? 'text-slate-600'
                                     : job.job_status === 'SPOOLER_DELIVERED'
-                                      ? 'text-emerald-700'
-                                      : 'text-blue-700'
+                                      ? 'text-blue-700'
+                                      : 'text-amber-700'
                               }`}
                             >
                               {job.job_status}
                             </div>
-                            <div className="text-[9px] text-slate-400">
+                            <div className="text-[9px] text-slate-500">
+                              {job.job_status === 'SPOOLER_DELIVERED' ? 'Spooler only (Not confirmed) • ' : ''}
                               {job.verification_level} ({job.capture_source})
                             </div>
                           </td>
@@ -1754,6 +1983,19 @@ export default function AccountingDashboard({
                             <div className="text-[10px] text-slate-500">
                               {job.payment_mode} • Est {formatRupees(job.estimated_amount_paise)}
                             </div>
+                            {job.payment_verification_status && (
+                              <div
+                                className={`text-[9px] font-bold mt-0.5 ${
+                                  job.payment_verification_status === 'CASH_CONFIRMED' || job.payment_verification_status === 'UPI_VERIFIED'
+                                    ? 'text-emerald-700'
+                                    : job.payment_verification_status === 'UNPAID'
+                                      ? 'text-rose-600'
+                                      : 'text-amber-700'
+                                }`}
+                              >
+                                {job.payment_verification_status}
+                              </div>
+                            )}
                           </td>
                           <td className="px-2.5 py-2 text-center">
                             <button
@@ -2392,37 +2634,77 @@ export default function AccountingDashboard({
                             tx.print_status === 'FAILED'
                               ? 'text-red-600'
                               : tx.print_status === 'CANCELLED'
-                                ? 'text-amber-700'
-                                : tx.print_status === 'COMPLETED' || tx.print_status === 'SPOOLER_DELIVERED'
+                                ? 'text-slate-600'
+                                : tx.print_status === 'COMPLETED'
                                   ? 'text-emerald-700'
-                                  : 'text-amber-700'
+                                  : tx.print_status === 'SPOOLER_DELIVERED'
+                                    ? 'text-blue-700'
+                                    : 'text-amber-700'
                           }`}
                         >
                           {tx.print_status}
                         </div>
-                        <div className="text-[9px] text-slate-400">{tx.verification_level}</div>
+                        <div className="text-[9px] text-slate-500">
+                          {tx.physical_confirmed
+                            ? 'Physically Confirmed'
+                            : tx.source_type === 'PVC_STUDIO' || tx.print_status === 'SPOOLER_DELIVERED'
+                              ? 'Pending Physical Confirm'
+                              : tx.verification_level}
+                        </div>
                       </td>
                       <td className="px-3 py-2 text-right whitespace-nowrap">
                         <div className="font-bold text-slate-900 tabular-nums">{formatRupees(tx.amount_paise)}</div>
                         <div className="text-[10px] font-semibold text-slate-500">
                           {tx.payment_mode === 'UPI_QR' ? 'UPI QR' : tx.payment_mode}
                         </div>
+                        {tx.payment_verification_status && (
+                          <div
+                            className={`text-[9px] font-bold mt-0.5 inline-block px-1.5 py-0.5 rounded border ${
+                              tx.payment_verification_status === 'CASH_CONFIRMED' ||
+                              tx.payment_verification_status === 'UPI_VERIFIED'
+                                ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+                                : tx.payment_verification_status === 'UNPAID'
+                                  ? 'bg-rose-50 text-rose-700 border-rose-200'
+                                  : tx.payment_verification_status === 'LEGACY_REVIEW'
+                                    ? 'bg-purple-50 text-purple-700 border-purple-200'
+                                    : tx.payment_verification_status === 'INTERNAL_TEST'
+                                      ? 'bg-slate-100 text-slate-600 border-slate-200'
+                                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                            }`}
+                          >
+                            {tx.payment_verification_status}
+                          </div>
+                        )}
                       </td>
-                      <td className="px-2.5 py-2 text-center">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (isExternal && matchedExtJob) {
-                              openExternalJobModal(matchedExtJob);
-                            } else if (!isExternal) {
-                              openCorrectionModal(tx);
-                            }
-                          }}
-                          title={isExternal ? 'Update external job payment/category' : 'Audit-logged correction'}
-                          className="p-1.5 rounded hover:bg-blue-50 text-[#1E3A8A] cursor-pointer"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                        </button>
+                      <td className="px-2.5 py-2 text-center whitespace-nowrap">
+                        <div className="inline-flex items-center gap-1">
+                          {tx.payment_verification_status !== 'CASH_CONFIRMED' &&
+                            tx.payment_verification_status !== 'UPI_VERIFIED' &&
+                            tx.payment_mode !== 'INTERNAL_TEST' && (
+                              <button
+                                type="button"
+                                onClick={() => openVerifyPaymentModal(tx)}
+                                title="Verify Cash received or UPI bank credit"
+                                className="p-1.5 rounded hover:bg-emerald-50 text-emerald-700 cursor-pointer"
+                              >
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (isExternal && matchedExtJob) {
+                                openExternalJobModal(matchedExtJob);
+                              } else if (!isExternal) {
+                                openCorrectionModal(tx);
+                              }
+                            }}
+                            title={isExternal ? 'Update external job payment/category' : 'Audit-logged correction'}
+                            className="p-1.5 rounded hover:bg-blue-50 text-[#1E3A8A] cursor-pointer"
+                          >
+                            <Edit3 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
                       </td>
                     </tr>
                     );
@@ -2587,13 +2869,41 @@ export default function AccountingDashboard({
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Payment Mode</label>
                 <select
                   value={manPayment}
-                  onChange={(e) => setManPayment(e.target.value as 'CASH' | 'UPI_QR')}
+                  onChange={(e) => {
+                    const next = e.target.value as 'CASH' | 'UPI_QR' | 'UNPAID';
+                    setManPayment(next);
+                    setManCashConfirmed(false);
+                    setManUpiVerified(false);
+                  }}
                   className="w-full border border-slate-300 rounded-lg px-2.5 py-2 text-xs bg-white"
                 >
                   <option value="CASH">Cash / नकद</option>
                   <option value="UPI_QR">UPI QR</option>
+                  <option value="UNPAID">Unpaid / बकाया</option>
                 </select>
               </div>
+              {manPayment === 'CASH' && (
+                <label className="col-span-2 flex items-start gap-2 text-xs text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-lg p-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={manCashConfirmed}
+                    onChange={(e) => setManCashConfirmed(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span>Cash received confirmed (adds to Verified Cash Collection)</span>
+                </label>
+              )}
+              {manPayment === 'UPI_QR' && (
+                <label className="col-span-2 flex items-start gap-2 text-xs text-blue-900 bg-blue-50 border border-blue-200 rounded-lg p-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={manUpiVerified}
+                    onChange={(e) => setManUpiVerified(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span>UPI bank credit verified (screenshot alone does not verify payment)</span>
+                </label>
+              )}
               <div className="col-span-2">
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Notes</label>
                 <input
@@ -2736,7 +3046,11 @@ export default function AccountingDashboard({
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Payment Mode</label>
                 <select
                   value={corrPayment}
-                  onChange={(e) => setCorrPayment(e.target.value as 'CASH' | 'UPI_QR' | 'UNPAID')}
+                  onChange={(e) => {
+                    setCorrPayment(e.target.value as 'CASH' | 'UPI_QR' | 'UNPAID');
+                    setCorrCashConfirmed(false);
+                    setCorrUpiVerified(false);
+                  }}
                   className="w-full border border-slate-300 rounded-lg px-2.5 py-2 text-xs bg-white"
                 >
                   <option value="CASH">Cash / नकद</option>
@@ -2744,6 +3058,28 @@ export default function AccountingDashboard({
                   <option value="UNPAID">Unpaid</option>
                 </select>
               </div>
+              {corrPayment === 'CASH' && (
+                <label className="col-span-2 flex items-start gap-2 text-xs text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-lg p-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={corrCashConfirmed}
+                    onChange={(e) => setCorrCashConfirmed(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span>Cash received confirmed (Verified Cash Collection)</span>
+                </label>
+              )}
+              {corrPayment === 'UPI_QR' && (
+                <label className="col-span-2 flex items-start gap-2 text-xs text-blue-900 bg-blue-50 border border-blue-200 rounded-lg p-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={corrUpiVerified}
+                    onChange={(e) => setCorrUpiVerified(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span>UPI bank credit verified (Verified UPI Collection)</span>
+                </label>
+              )}
               <div>
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Copies</label>
                 <input
@@ -2820,7 +3156,11 @@ export default function AccountingDashboard({
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Payment Mode</label>
                 <select
                   value={extPayment}
-                  onChange={(e) => setExtPayment(e.target.value as 'CASH' | 'UPI_QR' | 'UNPAID' | 'INTERNAL_TEST')}
+                  onChange={(e) => {
+                    setExtPayment(e.target.value as 'CASH' | 'UPI_QR' | 'UNPAID' | 'INTERNAL_TEST');
+                    setExtCashConfirmed(false);
+                    setExtUpiVerified(false);
+                  }}
                   className="w-full border border-slate-300 rounded-lg px-2.5 py-2 text-xs bg-white"
                 >
                   <option value="CASH">Cash / नकद</option>
@@ -2841,6 +3181,28 @@ export default function AccountingDashboard({
                   className="w-full border border-slate-300 rounded-lg px-2.5 py-2 text-xs font-semibold disabled:bg-slate-100"
                 />
               </div>
+              {extPayment === 'CASH' && (
+                <label className="col-span-2 flex items-start gap-2 text-xs text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-lg p-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={extCashConfirmed}
+                    onChange={(e) => setExtCashConfirmed(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span>Cash received confirmed (adds to Verified Cash Collection)</span>
+                </label>
+              )}
+              {extPayment === 'UPI_QR' && (
+                <label className="col-span-2 flex items-start gap-2 text-xs text-blue-900 bg-blue-50 border border-blue-200 rounded-lg p-2 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={extUpiVerified}
+                    onChange={(e) => setExtUpiVerified(e.target.checked)}
+                    className="mt-0.5"
+                  />
+                  <span>UPI bank credit verified (screenshot alone does not verify payment)</span>
+                </label>
+              )}
               <div className="col-span-2">
                 <label className="block text-xs font-semibold text-slate-700 mb-1">Print Accounting Category</label>
                 <select
@@ -2872,6 +3234,93 @@ export default function AccountingDashboard({
               </button>
               <button type="submit" className="px-4 py-2 rounded-lg bg-[#FF6B00] text-white text-xs font-bold cursor-pointer">
                 Save Update
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* MODAL: EXPLICIT PAYMENT VERIFICATION (CASH / UPI CREDIT)          */}
+      {/* ================================================================= */}
+      {verifyingEntry && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 flex items-center justify-center p-4">
+          <form
+            onSubmit={handleVerifyPayment}
+            className="bg-white rounded-xl max-w-md w-full p-5 shadow-xl space-y-3 border border-slate-200"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 pb-2">
+              <h4 className="font-bold text-[#1E3A8A]">
+                Verify Payment — {verifyingEntry.entry_code}
+              </h4>
+              <button type="button" onClick={() => setVerifyingEntry(null)} className="text-slate-400 hover:text-slate-700 cursor-pointer">
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="bg-slate-50 border border-slate-200 rounded-lg p-2.5 text-xs space-y-1">
+              <div><strong>Amount:</strong> {formatRupees(verifyingEntry.amount_paise)}</div>
+              <div><strong>Current Status:</strong> {verifyingEntry.payment_verification_status || 'LEGACY_REVIEW'}</div>
+              <div><strong>Print Status:</strong> {verifyingEntry.print_status}</div>
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">Payment Mode</label>
+              <select
+                value={verPayment}
+                onChange={(e) => {
+                  setVerPayment(e.target.value as 'CASH' | 'UPI_QR' | 'UNPAID' | 'INTERNAL_TEST');
+                  setVerCashConfirmed(false);
+                  setVerUpiVerified(false);
+                }}
+                className="w-full border border-slate-300 rounded-lg px-2.5 py-2 text-xs bg-white"
+              >
+                <option value="CASH">Cash / नकद</option>
+                <option value="UPI_QR">UPI QR</option>
+                <option value="UNPAID">Unpaid / बकाया</option>
+                <option value="INTERNAL_TEST">Internal Test (₹0)</option>
+              </select>
+            </div>
+            {verPayment === 'CASH' && (
+              <label className="flex items-start gap-2 text-xs text-emerald-900 bg-emerald-50 border border-emerald-200 rounded-lg p-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={verCashConfirmed}
+                  onChange={(e) => setVerCashConfirmed(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>
+                  <strong>I confirm cash has been physically received</strong> at the counter.
+                </span>
+              </label>
+            )}
+            {verPayment === 'UPI_QR' && (
+              <label className="flex items-start gap-2 text-xs text-blue-900 bg-blue-50 border border-blue-200 rounded-lg p-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={verUpiVerified}
+                  onChange={(e) => setVerUpiVerified(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span>
+                  <strong>I confirm actual UPI / bank credit received</strong> (not screenshot alone).
+                </span>
+              </label>
+            )}
+            <div>
+              <label className="block text-xs font-semibold text-slate-700 mb-1">UTR / Reference Note (Optional)</label>
+              <input
+                type="text"
+                value={verRefNote}
+                onChange={(e) => setVerRefNote(e.target.value)}
+                placeholder="e.g. UTR 432198765432 or Cash drawer confirmed"
+                className="w-full border border-slate-300 rounded-lg px-2.5 py-2 text-xs"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2">
+              <button type="button" onClick={() => setVerifyingEntry(null)} className="px-3 py-2 text-xs font-semibold text-slate-600 cursor-pointer">
+                Cancel
+              </button>
+              <button type="submit" className="px-4 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-bold cursor-pointer">
+                Save Verification
               </button>
             </div>
           </form>

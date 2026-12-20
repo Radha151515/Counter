@@ -995,6 +995,7 @@ export const AadhaarPvcStudio: React.FC<AadhaarPvcStudioProps> = ({
       form.append('tray_safety_confirmed', String(traySafetyChecked));
       form.append('two_pass_mode', String(twoPassMode));
       form.append('manual_flip_confirmed', String(manualFlipChecked));
+      form.append('payment_mode', 'UNPAID');
 
       const res = await apiRequest<{ job: PvcPrintJobRecord }>(
         '/api/admin/pvc-print/dispatch',

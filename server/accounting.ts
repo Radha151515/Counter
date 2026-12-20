@@ -10,6 +10,7 @@ import {
   type AccountingServiceType,
   type AccountingVerificationLevel,
   type DirectPrintJobRow,
+  type PaymentVerificationStatus,
   type PrintOrderRow,
   type PrinterCounterSnapshotRow,
   type PvcPrintJobRow,
@@ -149,6 +150,258 @@ function higherVerificationLevel(
   return VERIFICATION_RANK[incoming] >= VERIFICATION_RANK[current] ? incoming : current;
 }
 
+export type StrictPaymentMode = 'CASH' | 'UPI_QR' | 'UNPAID';
+
+/**
+ * Strict server-side payment_mode validator.
+ * NEVER silently converts missing or invalid values to 'CASH'.
+ */
+export function parseStrictPaymentMode(
+  raw: unknown,
+  opts?: { allowInternalTest?: boolean },
+): 'CASH' | 'UPI_QR' | 'UNPAID' | 'INTERNAL_TEST' {
+  if (typeof raw !== 'string') {
+    throw new Error('payment_mode is required (must be CASH, UPI_QR, or UNPAID)');
+  }
+  const upper = raw.trim().toUpperCase();
+  if (upper === 'CASH' || upper === 'UPI_QR' || upper === 'UNPAID') {
+    return upper;
+  }
+  if (opts?.allowInternalTest && upper === 'INTERNAL_TEST') {
+    return 'INTERNAL_TEST';
+  }
+  throw new Error(
+    opts?.allowInternalTest
+      ? 'Invalid payment_mode. Must be CASH, UPI_QR, UNPAID, or INTERNAL_TEST'
+      : 'Invalid payment_mode. Must be CASH, UPI_QR, or UNPAID',
+  );
+}
+
+/**
+ * Computes honest payment verification status from explicit Admin confirmations.
+ * - CASH is collected ONLY when cashConfirmed === true.
+ * - UPI_QR is collected ONLY when upiVerified === true (screenshots alone never verify).
+ * - UNPAID remains outstanding.
+ */
+export function resolvePaymentVerification(params: {
+  paymentMode: 'CASH' | 'UPI_QR' | 'UNPAID' | 'INTERNAL_TEST';
+  cashConfirmed?: boolean;
+  upiVerified?: boolean;
+  actorAdmin?: string;
+  isBackfill?: boolean;
+}): {
+  status: PaymentVerificationStatus;
+  verifiedAt: string | null;
+  verifiedBy: string | null;
+  needsAdminReview: number;
+  reviewReason: string | null;
+} {
+  const nowIso = new Date().toISOString().replace('T', ' ').slice(0, 19);
+  if (params.paymentMode === 'INTERNAL_TEST') {
+    return {
+      status: 'INTERNAL_TEST',
+      verifiedAt: null,
+      verifiedBy: null,
+      needsAdminReview: 0,
+      reviewReason: null,
+    };
+  }
+  if (params.paymentMode === 'UNPAID') {
+    return {
+      status: 'UNPAID',
+      verifiedAt: null,
+      verifiedBy: null,
+      needsAdminReview: 0,
+      reviewReason: null,
+    };
+  }
+  if (params.paymentMode === 'CASH') {
+    if (params.cashConfirmed === true) {
+      return {
+        status: 'CASH_CONFIRMED',
+        verifiedAt: nowIso,
+        verifiedBy: params.actorAdmin || 'Admin',
+        needsAdminReview: 0,
+        reviewReason: null,
+      };
+    }
+    if (params.isBackfill) {
+      return {
+        status: 'LEGACY_REVIEW',
+        verifiedAt: null,
+        verifiedBy: null,
+        needsAdminReview: 1,
+        reviewReason: 'Legacy CASH entry lacks explicit Admin cash confirmation timestamp',
+      };
+    }
+    return {
+      status: 'PENDING_VERIFICATION',
+      verifiedAt: null,
+      verifiedBy: null,
+      needsAdminReview: 0,
+      reviewReason: 'Awaiting explicit Admin confirmation that cash was received',
+    };
+  }
+  // UPI_QR
+  if (params.upiVerified === true) {
+    return {
+      status: 'UPI_VERIFIED',
+      verifiedAt: nowIso,
+      verifiedBy: params.actorAdmin || 'Admin',
+      needsAdminReview: 0,
+      reviewReason: null,
+    };
+  }
+  if (params.isBackfill) {
+    return {
+      status: 'LEGACY_REVIEW',
+      verifiedAt: null,
+      verifiedBy: null,
+      needsAdminReview: 1,
+      reviewReason: 'Legacy UPI entry lacks explicit bank/UPI credit verification timestamp',
+    };
+  }
+  return {
+    status: 'PENDING_VERIFICATION',
+    verifiedAt: null,
+    verifiedBy: null,
+    needsAdminReview: 0,
+    reviewReason: 'Awaiting actual UPI/bank credit verification (screenshot alone is not verified)',
+  };
+}
+
+const PRINT_STATUS_RANK: Record<AccountingEntryRow['print_status'], number> = {
+  QUEUED: 1,
+  DISPATCHED: 2,
+  PRINTING: 3,
+  SPOOLER_SUBMITTED: 4,
+  SPOOLER_DELIVERED: 5,
+  COMPLETED: 6,
+  FAILED: 7,
+  CANCELLED: 8,
+};
+
+/**
+ * Prevents delayed/out-of-order spooler callbacks from regressing terminal statuses.
+ * Only allows explicit retry transition when allowRetry === true.
+ */
+function nextPrintStatusSafe(
+  current: AccountingEntryRow['print_status'],
+  incoming: AccountingEntryRow['print_status'],
+  allowRetry = false,
+): AccountingEntryRow['print_status'] {
+  if (current === incoming) return current;
+  if (current === 'COMPLETED') {
+    // Never regress a confirmed completed print back to pending/spooler/failed/cancelled
+    return 'COMPLETED';
+  }
+  if (current === 'FAILED' || current === 'CANCELLED') {
+    if (allowRetry && incoming === 'QUEUED') return 'QUEUED';
+    return current;
+  }
+  if (incoming === 'FAILED' || incoming === 'CANCELLED') {
+    return incoming;
+  }
+  return PRINT_STATUS_RANK[incoming] >= PRINT_STATUS_RANK[current] ? incoming : current;
+}
+
+export function isPendingPrintStatus(status: string): boolean {
+  return (
+    status === 'QUEUED' ||
+    status === 'DISPATCHED' ||
+    status === 'PRINTING' ||
+    status === 'SPOOLER_SUBMITTED' ||
+    status === 'SPOOLER_DELIVERED'
+  );
+}
+
+/**
+ * Guarantees at most ONE non-failed, non-cancelled job inside a PVC session_group_id
+ * carries the physical card count (1) and PVC fee. Handles out-of-order creation,
+ * retries, and FRONT-fail → BACK-succeed promotion deterministically.
+ */
+export function reconcilePvcSessionGroup(sessionGroupId: string): void {
+  if (!sessionGroupId || !sessionGroupId.trim()) return;
+  const rows = db
+    .prepare(
+      `SELECT ae.*, pj.side AS pvc_side, pj.id AS pvc_job_id, pj.physical_confirmed AS pvc_physical_confirmed
+       FROM accounting_entries ae
+       INNER JOIN pvc_print_jobs pj ON ae.dedupe_key = ('PVC_JOB:' || pj.id)
+       WHERE pj.session_group_id = ?
+         AND pj.side != 'TEST'
+       ORDER BY
+         CASE WHEN pj.physical_confirmed = 1 THEN 0 ELSE 1 END ASC,
+         CASE WHEN pj.side = 'FRONT' THEN 0 ELSE 1 END ASC,
+         pj.id ASC`,
+    )
+    .all(sessionGroupId) as Array<AccountingEntryRow & { pvc_side: string; pvc_job_id: number; pvc_physical_confirmed: number }>;
+
+  if (rows.length === 0) return;
+
+  const activeRows = rows.filter((r) => r.print_status !== 'FAILED' && r.print_status !== 'CANCELLED');
+  const winner = activeRows.length > 0 ? activeRows[0] : null;
+  const rates = getAccountingRates();
+
+  // Preserve any existing recorded fee/payment from the group if the fee holder failed/cancelled and ownership moves
+  const priorCarrier = rows.find((r) => r.amount_paise > 0 || r.pvc_cards_count > 0);
+  const groupRate = priorCarrier && priorCarrier.rate_paise > 0 ? priorCarrier.rate_paise : rates.pvc_card_paise;
+  const groupAmount = priorCarrier && priorCarrier.amount_paise > 0 ? priorCarrier.amount_paise : rates.pvc_card_paise;
+
+  const updateStmt = db.prepare(
+    `UPDATE accounting_entries
+     SET pvc_cards_count = ?,
+         actual_sheets_used = ?,
+         rate_paise = ?,
+         amount_paise = ?,
+         updated_at = datetime('now')
+     WHERE id = ?`,
+  );
+
+  for (const r of rows) {
+    if (winner && r.id === winner.id) {
+      if (r.pvc_cards_count !== 1 || r.actual_sheets_used !== 1 || r.rate_paise !== groupRate || r.amount_paise !== groupAmount) {
+        updateStmt.run(1, 1, groupRate, groupAmount, r.id);
+      }
+      // If ownership moved from a failed/cancelled sibling with verified payment, preserve payment metadata without losing review honesty
+      if (
+        priorCarrier &&
+        priorCarrier.id !== r.id &&
+        (r.payment_mode === 'UNPAID' || r.payment_verification_status === 'UNPAID') &&
+        priorCarrier.payment_mode !== 'UNPAID'
+      ) {
+        db.prepare(
+          `UPDATE accounting_entries
+           SET payment_mode = ?,
+               payment_verification_status = ?,
+               payment_verified_at = ?,
+               payment_verified_by = ?,
+               needs_admin_review = ?,
+               review_reason = ?,
+               updated_at = datetime('now')
+           WHERE id = ?`,
+        ).run(
+          priorCarrier.payment_mode,
+          priorCarrier.payment_verification_status,
+          priorCarrier.payment_verified_at,
+          priorCarrier.payment_verified_by,
+          priorCarrier.needs_admin_review,
+          priorCarrier.review_reason,
+          r.id,
+        );
+      }
+    } else if (!winner && priorCarrier && r.id === priorCarrier.id) {
+      // All passes failed/cancelled: keep audit trail of the 1 failed attempt row cleanly at 0 revenue/card counted (isCountedSuccess excludes FAILED/CANCELLED anyway)
+      if (r.pvc_cards_count !== 0 || r.actual_sheets_used !== 0) {
+        updateStmt.run(0, 0, r.rate_paise, 0, r.id);
+      }
+    } else {
+      if (r.pvc_cards_count !== 0 || r.actual_sheets_used !== 0 || r.rate_paise !== 0 || r.amount_paise !== 0) {
+        updateStmt.run(0, 0, 0, 0, r.id);
+      }
+    }
+  }
+}
+
 /**
  * Duplicate-proof sync of a Customer A4 Order into accounting_entries.
  * Never alters historical rate_paise or amount_paise once recorded.
@@ -160,6 +413,10 @@ export function recordOrderAccounting(
     printStatus?: string;
     verificationLevel?: AccountingVerificationLevel;
     actorAdmin?: string;
+    cashConfirmed?: boolean;
+    upiVerified?: boolean;
+    isBackfill?: boolean;
+    allowRetry?: boolean;
   },
 ): AccountingEntryRow | null {
   const order =
@@ -168,14 +425,18 @@ export function recordOrderAccounting(
       : orderOrId;
   if (!order) return null;
 
-  // Record orders only once payment is verified/cash-received or print has been queued/executed
+  // Record orders only once payment is verified/cash-received, print has been queued/executed, or order was cancelled after entry
   const eligiblePayment = order.payment_status === 'PAYMENT_APPROVED' || order.payment_status === 'CASH_RECEIVED';
   const eligiblePrint =
     order.print_status === 'QUEUED' ||
     order.print_status === 'PRINTING' ||
     order.print_status === 'COMPLETED' ||
-    order.print_status === 'FAILED';
-  if (!eligiblePayment && !eligiblePrint) {
+    order.print_status === 'FAILED' ||
+    order.print_status === 'CANCELLED';
+  const existingPre = db.prepare('SELECT * FROM accounting_entries WHERE dedupe_key = ?').get(`ORDER:${order.id}`) as
+    | AccountingEntryRow
+    | undefined;
+  if (!eligiblePayment && !eligiblePrint && !existingPre) {
     return null;
   }
 
@@ -187,33 +448,87 @@ export function recordOrderAccounting(
 
   const printerName = opts?.assignedPrinter || latestJob?.assigned_printer || settings.selected_printer_name || 'Brother DCP-B7640DWB';
   const printerRole = classifyPrinterRole(printerName);
-  const printStatus = normalizePrintStatus(opts?.printStatus || latestJob?.job_status || order.print_status);
+  const rawIncomingStatus = order.cancelled_at
+    ? 'CANCELLED'
+    : opts?.printStatus || latestJob?.job_status || order.print_status;
+  const incomingPrintStatus = normalizePrintStatus(rawIncomingStatus);
 
   let incomingVerification: AccountingVerificationLevel = opts?.verificationLevel || 'SUBMITTED';
   if (!opts?.verificationLevel) {
-    if (printStatus === 'COMPLETED' || printStatus === 'SPOOLER_SUBMITTED' || printStatus === 'SPOOLER_DELIVERED') {
+    if (incomingPrintStatus === 'COMPLETED' || incomingPrintStatus === 'SPOOLER_SUBMITTED' || incomingPrintStatus === 'SPOOLER_DELIVERED') {
       incomingVerification = 'SPOOLED';
     } else {
       incomingVerification = 'SUBMITTED';
     }
   }
 
-  const existing = db.prepare('SELECT * FROM accounting_entries WHERE dedupe_key = ?').get(dedupeKey) as
-    | AccountingEntryRow
-    | undefined;
+  // Derive payment mode & verification honestly from order state + explicit flags
+  const paymentMode: AccountingEntryRow['payment_mode'] =
+    order.payment_mode === 'UPI_QR' ? 'UPI_QR' : order.payment_mode === 'CASH' ? 'CASH' : 'UNPAID';
+  const cashConfirmed =
+    opts?.cashConfirmed === true || (paymentMode === 'CASH' && order.payment_status === 'CASH_RECEIVED' && Boolean(order.verified_at));
+  const upiVerified =
+    opts?.upiVerified === true || (paymentMode === 'UPI_QR' && order.payment_status === 'PAYMENT_APPROVED' && Boolean(order.verified_at));
 
-  if (existing) {
-    const nextLevel = higherVerificationLevel(existing.verification_level, incomingVerification);
-    db.prepare(
-      `UPDATE accounting_entries
-       SET print_status = ?,
-           verification_level = ?,
-           printer_name = ?,
-           printer_role = ?,
-           updated_at = datetime('now')
-       WHERE id = ?`,
-    ).run(printStatus, nextLevel, printerName, printerRole, existing.id);
-    return db.prepare('SELECT * FROM accounting_entries WHERE id = ?').get(existing.id) as AccountingEntryRow;
+  const payVer = resolvePaymentVerification({
+    paymentMode,
+    cashConfirmed,
+    upiVerified,
+    actorAdmin: opts?.actorAdmin || order.verified_by_admin || 'Admin',
+    isBackfill: opts?.isBackfill && !cashConfirmed && !upiVerified,
+  });
+
+  if (existingPre) {
+    const nextStatus = nextPrintStatusSafe(existingPre.print_status, incomingPrintStatus, opts?.allowRetry);
+    const nextLevel = higherVerificationLevel(existingPre.verification_level, incomingVerification);
+    // Only upgrade payment verification when explicitly verified (never downgrade a verified payment on callback/backfill)
+    const shouldUpgradePayment =
+      existingPre.payment_verification_status !== 'CASH_CONFIRMED' &&
+      existingPre.payment_verification_status !== 'UPI_VERIFIED' &&
+      (payVer.status === 'CASH_CONFIRMED' || payVer.status === 'UPI_VERIFIED');
+    const shouldFlagLegacy =
+      opts?.isBackfill &&
+      existingPre.payment_verification_status === 'LEGACY_REVIEW' &&
+      (payVer.status === 'CASH_CONFIRMED' || payVer.status === 'UPI_VERIFIED');
+
+    if (shouldUpgradePayment || shouldFlagLegacy) {
+      db.prepare(
+        `UPDATE accounting_entries
+         SET print_status = ?,
+             verification_level = ?,
+             printer_name = ?,
+             printer_role = ?,
+             payment_mode = ?,
+             payment_verification_status = ?,
+             payment_verified_at = ?,
+             payment_verified_by = ?,
+             needs_admin_review = 0,
+             review_reason = NULL,
+             updated_at = datetime('now')
+         WHERE id = ?`,
+      ).run(
+        nextStatus,
+        nextLevel,
+        printerName,
+        printerRole,
+        paymentMode,
+        payVer.status,
+        order.verified_at || payVer.verifiedAt,
+        order.verified_by_admin || payVer.verifiedBy,
+        existingPre.id,
+      );
+    } else {
+      db.prepare(
+        `UPDATE accounting_entries
+         SET print_status = ?,
+             verification_level = ?,
+             printer_name = ?,
+             printer_role = ?,
+             updated_at = datetime('now')
+         WHERE id = ?`,
+      ).run(nextStatus, nextLevel, printerName, printerRole, existingPre.id);
+    }
+    return db.prepare('SELECT * FROM accounting_entries WHERE id = ?').get(existingPre.id) as AccountingEntryRow;
   }
 
   const pagesPerCopy = Math.max(1, Number(order.total_a4_sheets || 1));
@@ -221,8 +536,6 @@ export function recordOrderAccounting(
   const totalPrintedPages = pagesPerCopy * copies;
   const duplexMode: 'SIMPLEX' | 'DUPLEX' = order.print_mode === 'DUPLEX' ? 'DUPLEX' : 'SIMPLEX';
   const actualSheetsUsed = computeActualSheets(pagesPerCopy, copies, duplexMode);
-  const paymentMode: AccountingEntryRow['payment_mode'] =
-    order.payment_mode === 'UPI_QR' ? 'UPI_QR' : order.payment_mode === 'CASH' ? 'CASH' : 'UNPAID';
   const entryDate = toIstDateString(order.verified_at || order.created_at);
   const entryCode = generateAccountingEntryCode('ORD');
 
@@ -232,9 +545,11 @@ export function recordOrderAccounting(
       printer_role, printer_name, color_mode, duplex_mode, paper_size,
       copies, pages_per_copy, total_printed_pages, actual_sheets_used,
       passport_photos_count, pvc_cards_count, photo_4x6_sheets_count,
-      rate_paise, amount_paise, payment_mode, print_status,
-      verification_level, hardware_reconciled, notes, created_by_admin, entry_date, created_at
-    ) VALUES (?, ?, 'ORDER_A4', ?, 'CUSTOMER_DOC_PRINT', ?, ?, 'BW', ?, 'A4', ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+      rate_paise, amount_paise, payment_mode,
+      payment_verification_status, payment_verified_at, payment_verified_by,
+      physical_confirmed, needs_admin_review, review_reason,
+      print_status, verification_level, hardware_reconciled, notes, created_by_admin, entry_date, created_at
+    ) VALUES (?, ?, 'ORDER_A4', ?, 'CUSTOMER_DOC_PRINT', ?, ?, 'BW', ?, 'A4', ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
   ).run(
     entryCode,
     dedupeKey,
@@ -249,7 +564,12 @@ export function recordOrderAccounting(
     Math.max(0, Number(order.rate_per_sheet_paise || 0)),
     Math.max(0, Number(order.total_amount_paise || 0)),
     paymentMode,
-    printStatus,
+    payVer.status,
+    order.verified_at && (payVer.status === 'CASH_CONFIRMED' || payVer.status === 'UPI_VERIFIED') ? order.verified_at : payVer.verifiedAt,
+    payVer.verifiedBy,
+    payVer.needsAdminReview,
+    payVer.reviewReason,
+    incomingPrintStatus,
     incomingVerification,
     order.customer_name ? `Customer: ${order.customer_name}` : 'Customer QR Print Order',
     opts?.actorAdmin || order.verified_by_admin || 'SYSTEM',
@@ -269,10 +589,14 @@ export function recordPvcJobAccounting(
   pvcJobOrId: number | PvcPrintJobRow,
   opts?: {
     paymentMode?: 'CASH' | 'UPI_QR' | 'UNPAID';
+    cashConfirmed?: boolean;
+    upiVerified?: boolean;
     verificationLevel?: AccountingVerificationLevel;
     actorAdmin?: string;
     documentCode?: string;
     notesOverride?: string;
+    isBackfill?: boolean;
+    allowRetry?: boolean;
   },
 ): AccountingEntryRow | null {
   const pvcJob =
@@ -286,12 +610,21 @@ export function recordPvcJobAccounting(
   }
 
   const dedupeKey = `PVC_JOB:${pvcJob.id}`;
-  const printStatus = normalizePrintStatus(pvcJob.spooler_status);
+  const isPhysicallyConfirmed = Boolean(pvcJob.physical_confirmed);
+  // Confirmed physical PVC output promotes print_status to COMPLETED; spooler delivery alone NEVER does.
+  const incomingPrintStatus: AccountingEntryRow['print_status'] = isPhysicallyConfirmed
+    ? 'COMPLETED'
+    : normalizePrintStatus(pvcJob.spooler_status);
+
   let incomingVerification: AccountingVerificationLevel = opts?.verificationLevel || 'SUBMITTED';
   if (!opts?.verificationLevel) {
-    if (pvcJob.physical_confirmed) {
+    if (isPhysicallyConfirmed) {
       incomingVerification = 'CONFIRMED_MANUAL';
-    } else if (printStatus === 'SPOOLER_SUBMITTED' || printStatus === 'SPOOLER_DELIVERED' || printStatus === 'COMPLETED') {
+    } else if (
+      incomingPrintStatus === 'SPOOLER_SUBMITTED' ||
+      incomingPrintStatus === 'SPOOLER_DELIVERED' ||
+      incomingPrintStatus === 'COMPLETED'
+    ) {
       incomingVerification = 'SPOOLED';
     } else {
       incomingVerification = 'SUBMITTED';
@@ -303,16 +636,53 @@ export function recordPvcJobAccounting(
     | undefined;
 
   if (existing) {
+    const nextStatus = isPhysicallyConfirmed
+      ? 'COMPLETED'
+      : nextPrintStatusSafe(existing.print_status, incomingPrintStatus, opts?.allowRetry);
     const nextLevel = higherVerificationLevel(existing.verification_level, incomingVerification);
+    const nextPhysical = existing.physical_confirmed || isPhysicallyConfirmed ? 1 : 0;
+    const nextPhysicalAt = existing.physical_confirmed_at || pvcJob.physical_confirmed_at || null;
+    const nextPhysicalBy = existing.physical_confirmed_by || pvcJob.physical_confirmed_by || null;
+
     db.prepare(
       `UPDATE accounting_entries
        SET print_status = ?,
            verification_level = ?,
+           physical_confirmed = ?,
+           physical_confirmed_at = ?,
+           physical_confirmed_by = ?,
            updated_at = datetime('now')
        WHERE id = ?`,
-    ).run(printStatus, nextLevel, existing.id);
+    ).run(nextStatus, nextLevel, nextPhysical, nextPhysicalAt, nextPhysicalBy, existing.id);
+
+    reconcilePvcSessionGroup(pvcJob.session_group_id);
     return db.prepare('SELECT * FROM accounting_entries WHERE id = ?').get(existing.id) as AccountingEntryRow;
   }
+
+  // Require explicit payment mode for live requests; backfill without known payment stays UNPAID + LEGACY_REVIEW
+  let paymentMode: AccountingEntryRow['payment_mode'];
+  if (opts?.paymentMode) {
+    paymentMode = parseStrictPaymentMode(opts.paymentMode) as 'CASH' | 'UPI_QR' | 'UNPAID';
+  } else if (opts?.isBackfill) {
+    paymentMode = 'UNPAID';
+  } else {
+    throw new Error('payment_mode is required for PVC job accounting (CASH, UPI_QR, or UNPAID)');
+  }
+
+  const payVer = opts?.isBackfill
+    ? {
+        status: 'LEGACY_REVIEW' as PaymentVerificationStatus,
+        verifiedAt: null,
+        verifiedBy: null,
+        needsAdminReview: 1,
+        reviewReason: 'Legacy PVC job backfilled without recorded payment mode',
+      }
+    : resolvePaymentVerification({
+        paymentMode,
+        cashConfirmed: opts?.cashConfirmed,
+        upiVerified: opts?.upiVerified,
+        actorAdmin: opts?.actorAdmin || pvcJob.created_by_admin || 'Admin',
+      });
 
   // Check if another non-failed pass for the exact same PVC card session already counted the physical card
   const siblingCounted = db
@@ -333,7 +703,6 @@ export function recordPvcJobAccounting(
   const actualSheetsUsed = isSecondPassOfSameCard ? 0 : 1;
   const ratePaise = isSecondPassOfSameCard ? 0 : rates.pvc_card_paise;
   const amountPaise = isSecondPassOfSameCard ? 0 : rates.pvc_card_paise;
-  const paymentMode: AccountingEntryRow['payment_mode'] = opts?.paymentMode || 'CASH';
   const printerRole = classifyPrinterRole(pvcJob.assigned_printer) === 'OTHER' ? 'EPSON_L8050' : classifyPrinterRole(pvcJob.assigned_printer);
   const entryDate = toIstDateString(pvcJob.created_at);
   const entryCode = generateAccountingEntryCode('PVC');
@@ -341,7 +710,7 @@ export function recordPvcJobAccounting(
   const notes = opts?.notesOverride
     ? opts.notesOverride.slice(0, 300)
     : isSecondPassOfSameCard
-      ? `${pvcJob.doc_type} (${pvcJob.side} pass — physical PVC card & fee already counted on Front pass)`
+      ? `${pvcJob.doc_type} (${pvcJob.side} pass — physical PVC card & fee grouped with session ${pvcJob.session_group_id.slice(0, 8)})`
       : `${pvcJob.doc_type} (${pvcJob.side} side — 86×54mm CR80 PVC)`;
 
   const sourceRefId = opts?.documentCode ? `${pvcJob.job_code} | ${opts.documentCode}` : pvcJob.job_code;
@@ -352,9 +721,12 @@ export function recordPvcJobAccounting(
       printer_role, printer_name, color_mode, duplex_mode, paper_size,
       copies, pages_per_copy, total_printed_pages, actual_sheets_used,
       passport_photos_count, pvc_cards_count, photo_4x6_sheets_count,
-      rate_paise, amount_paise, payment_mode, print_status,
-      verification_level, hardware_reconciled, notes, created_by_admin, entry_date, created_at
-    ) VALUES (?, ?, 'PVC_STUDIO', ?, 'PVC_CARD', ?, ?, 'COLOR', 'SIMPLEX', 'CR80 86x54mm', 1, 1, 1, ?, 0, ?, 0, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+      rate_paise, amount_paise, payment_mode,
+      payment_verification_status, payment_verified_at, payment_verified_by,
+      physical_confirmed, physical_confirmed_at, physical_confirmed_by,
+      needs_admin_review, review_reason,
+      print_status, verification_level, hardware_reconciled, notes, created_by_admin, entry_date, created_at
+    ) VALUES (?, ?, 'PVC_STUDIO', ?, 'PVC_CARD', ?, ?, 'COLOR', 'SIMPLEX', 'CR80 86x54mm', 1, 1, 1, ?, 0, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
   ).run(
     entryCode,
     dedupeKey,
@@ -366,7 +738,15 @@ export function recordPvcJobAccounting(
     ratePaise,
     amountPaise,
     paymentMode,
-    printStatus,
+    payVer.status,
+    payVer.verifiedAt,
+    payVer.verifiedBy,
+    isPhysicallyConfirmed ? 1 : 0,
+    pvcJob.physical_confirmed_at || null,
+    pvcJob.physical_confirmed_by || null,
+    payVer.needsAdminReview,
+    payVer.reviewReason,
+    incomingPrintStatus,
     incomingVerification,
     notes,
     opts?.actorAdmin || pvcJob.created_by_admin || 'Admin',
@@ -374,6 +754,7 @@ export function recordPvcJobAccounting(
     pvcJob.created_at || new Date().toISOString().replace('T', ' ').slice(0, 19),
   );
 
+  reconcilePvcSessionGroup(pvcJob.session_group_id);
   return db.prepare('SELECT * FROM accounting_entries WHERE dedupe_key = ?').get(dedupeKey) as AccountingEntryRow;
 }
 
@@ -391,8 +772,12 @@ export function recordDirectJobAccounting(
     documentCode?: string;
     notesOverride?: string;
     paymentMode?: 'CASH' | 'UPI_QR' | 'UNPAID';
+    cashConfirmed?: boolean;
+    upiVerified?: boolean;
     verificationLevel?: AccountingVerificationLevel;
     actorAdmin?: string;
+    isBackfill?: boolean;
+    allowRetry?: boolean;
   },
 ): AccountingEntryRow | null {
   const directJob =
@@ -406,10 +791,14 @@ export function recordDirectJobAccounting(
   }
 
   const dedupeKey = `DIRECT_JOB:${directJob.id}`;
-  const printStatus = normalizePrintStatus(directJob.job_status);
+  const incomingPrintStatus = normalizePrintStatus(directJob.job_status);
   let incomingVerification: AccountingVerificationLevel = opts?.verificationLevel || 'SUBMITTED';
   if (!opts?.verificationLevel) {
-    if (printStatus === 'COMPLETED' || printStatus === 'SPOOLER_SUBMITTED' || printStatus === 'SPOOLER_DELIVERED') {
+    if (
+      incomingPrintStatus === 'COMPLETED' ||
+      incomingPrintStatus === 'SPOOLER_SUBMITTED' ||
+      incomingPrintStatus === 'SPOOLER_DELIVERED'
+    ) {
       incomingVerification = 'SPOOLED';
     } else {
       incomingVerification = 'SUBMITTED';
@@ -421,6 +810,7 @@ export function recordDirectJobAccounting(
     | undefined;
 
   if (existing) {
+    const nextStatus = nextPrintStatusSafe(existing.print_status, incomingPrintStatus, opts?.allowRetry);
     const nextLevel = higherVerificationLevel(existing.verification_level, incomingVerification);
     db.prepare(
       `UPDATE accounting_entries
@@ -428,9 +818,33 @@ export function recordDirectJobAccounting(
            verification_level = ?,
            updated_at = datetime('now')
        WHERE id = ?`,
-    ).run(printStatus, nextLevel, existing.id);
+    ).run(nextStatus, nextLevel, existing.id);
     return db.prepare('SELECT * FROM accounting_entries WHERE id = ?').get(existing.id) as AccountingEntryRow;
   }
+
+  let paymentMode: AccountingEntryRow['payment_mode'];
+  if (opts?.paymentMode) {
+    paymentMode = parseStrictPaymentMode(opts.paymentMode) as 'CASH' | 'UPI_QR' | 'UNPAID';
+  } else if (opts?.isBackfill) {
+    paymentMode = 'UNPAID';
+  } else {
+    throw new Error('payment_mode is required for direct print job accounting (CASH, UPI_QR, or UNPAID)');
+  }
+
+  const payVer = opts?.isBackfill
+    ? {
+        status: 'LEGACY_REVIEW' as PaymentVerificationStatus,
+        verifiedAt: null,
+        verifiedBy: null,
+        needsAdminReview: 1,
+        reviewReason: 'Legacy direct print job backfilled without recorded payment mode',
+      }
+    : resolvePaymentVerification({
+        paymentMode,
+        cashConfirmed: opts?.cashConfirmed,
+        upiVerified: opts?.upiVerified,
+        actorAdmin: opts?.actorAdmin || directJob.created_by_admin || 'Admin',
+      });
 
   const rates = getAccountingRates();
   const copies = Math.max(1, Number(directJob.copies || 1));
@@ -465,7 +879,6 @@ export function recordDirectJobAccounting(
     serviceType === 'PASSPORT_PHOTO'
       ? copies * ratePaise
       : totalPrintedPages * ratePaise;
-  const paymentMode: AccountingEntryRow['payment_mode'] = opts?.paymentMode || 'CASH';
   const entryDate = toIstDateString(directJob.created_at);
   const entryCode = generateAccountingEntryCode(serviceType === 'PASSPORT_PHOTO' ? 'PSP' : opts?.documentCode ? 'LIB' : 'DIR');
   const sourceRefId = opts?.documentCode ? `${directJob.job_code} | ${opts.documentCode}` : directJob.job_code;
@@ -481,9 +894,11 @@ export function recordDirectJobAccounting(
       printer_role, printer_name, color_mode, duplex_mode, paper_size,
       copies, pages_per_copy, total_printed_pages, actual_sheets_used,
       passport_photos_count, pvc_cards_count, photo_4x6_sheets_count,
-      rate_paise, amount_paise, payment_mode, print_status,
-      verification_level, hardware_reconciled, notes, created_by_admin, entry_date, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+      rate_paise, amount_paise, payment_mode,
+      payment_verification_status, payment_verified_at, payment_verified_by,
+      physical_confirmed, needs_admin_review, review_reason,
+      print_status, verification_level, hardware_reconciled, notes, created_by_admin, entry_date, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, 0, ?, ?, ?, ?)`,
   ).run(
     entryCode,
     dedupeKey,
@@ -504,7 +919,12 @@ export function recordDirectJobAccounting(
     ratePaise,
     amountPaise,
     paymentMode,
-    printStatus,
+    payVer.status,
+    payVer.verifiedAt,
+    payVer.verifiedBy,
+    payVer.needsAdminReview,
+    payVer.reviewReason,
+    incomingPrintStatus,
     incomingVerification,
     notes,
     opts?.actorAdmin || directJob.created_by_admin || 'Admin',
@@ -516,34 +936,72 @@ export function recordDirectJobAccounting(
 }
 
 /**
- * Idempotent backfill on startup so existing orders, PVC jobs, and passport jobs appear in accounting.
+ * Idempotent, conservative backfill on startup.
+ * - Never converts historical pending/spooler jobs to COMPLETED.
+ * - Never guesses CASH or marks historical unpaid/legacy entries as verified paid.
+ * - Flags uncertain legacy accounting rows for Admin review without deleting/altering amounts.
  */
 export function backfillExistingAccounting(): void {
   const orders = db
     .prepare(
       `SELECT * FROM print_orders
        WHERE payment_status IN ('PAYMENT_APPROVED', 'CASH_RECEIVED')
-          OR print_status IN ('QUEUED', 'PRINTING', 'COMPLETED', 'FAILED')
+          OR print_status IN ('QUEUED', 'PRINTING', 'COMPLETED', 'FAILED', 'CANCELLED')
        ORDER BY id ASC`,
     )
     .all() as PrintOrderRow[];
   for (const o of orders) {
-    recordOrderAccounting(o);
+    recordOrderAccounting(o, { isBackfill: true });
   }
 
   const pvcJobs = db
     .prepare(`SELECT * FROM pvc_print_jobs WHERE side != 'TEST' ORDER BY id ASC`)
     .all() as PvcPrintJobRow[];
+  const sessionGroups = new Set<string>();
   for (const pj of pvcJobs) {
-    recordPvcJobAccounting(pj);
+    recordPvcJobAccounting(pj, { isBackfill: true });
+    if (pj.session_group_id) sessionGroups.add(pj.session_group_id);
+  }
+  for (const sg of sessionGroups) {
+    reconcilePvcSessionGroup(sg);
   }
 
   const directJobs = db
     .prepare(`SELECT * FROM direct_print_jobs WHERE job_type != 'BROTHER_TEST_PDF' ORDER BY id ASC`)
     .all() as DirectPrintJobRow[];
   for (const dj of directJobs) {
-    recordDirectJobAccounting(dj);
+    recordDirectJobAccounting(dj, { isBackfill: true });
   }
+
+  // Flag any pre-existing legacy rows that still carry default LEGACY_REVIEW without an explicit review reason
+  db.prepare(
+    `UPDATE accounting_entries
+     SET needs_admin_review = 1,
+         review_reason = COALESCE(review_reason, 'Legacy record created prior to strict payment verification audit')
+     WHERE payment_verification_status = 'LEGACY_REVIEW'
+       AND payment_verified_at IS NULL
+       AND payment_mode != 'INTERNAL_TEST'
+       AND needs_admin_review = 0`,
+  ).run();
+
+  // Backfill UNPAID/INTERNAL_TEST legacy defaults honestly (never falsely flag UNPAID or INTERNAL_TEST)
+  db.prepare(
+    `UPDATE accounting_entries
+     SET payment_verification_status = 'UNPAID',
+         needs_admin_review = 0,
+         review_reason = NULL
+     WHERE payment_verification_status = 'LEGACY_REVIEW'
+       AND payment_mode = 'UNPAID'`,
+  ).run();
+
+  db.prepare(
+    `UPDATE accounting_entries
+     SET payment_verification_status = 'INTERNAL_TEST',
+         needs_admin_review = 0,
+         review_reason = NULL
+     WHERE payment_verification_status = 'LEGACY_REVIEW'
+       AND payment_mode = 'INTERNAL_TEST'`,
+  ).run();
 }
 
 export interface CreateManualPhotocopyInput {
@@ -551,7 +1009,9 @@ export interface CreateManualPhotocopyInput {
   originalsPages: number;
   setsCopies: number;
   ratePerPagePaise?: number;
-  paymentMode: 'CASH' | 'UPI_QR';
+  paymentMode: 'CASH' | 'UPI_QR' | 'UNPAID';
+  cashConfirmed?: boolean;
+  upiVerified?: boolean;
   hardwareReconciled?: boolean;
   notes?: string;
   entryDate?: string;
@@ -563,6 +1023,14 @@ export function createManualPhotocopyEntry(input: CreateManualPhotocopyInput): {
   entry: AccountingEntryRow;
   duplicate: boolean;
 } {
+  const paymentMode = parseStrictPaymentMode(input.paymentMode) as 'CASH' | 'UPI_QR' | 'UNPAID';
+  const payVer = resolvePaymentVerification({
+    paymentMode,
+    cashConfirmed: input.cashConfirmed,
+    upiVerified: input.upiVerified,
+    actorAdmin: input.adminName,
+  });
+
   const dedupeKey = input.idempotencyKey
     ? `PHOTOCOPY:${input.idempotencyKey.trim().slice(0, 120)}`
     : `PHOTOCOPY:${crypto.randomUUID()}`;
@@ -582,9 +1050,7 @@ export function createManualPhotocopyEntry(input: CreateManualPhotocopyInput): {
   const serviceType: AccountingServiceType = isDouble ? 'PHOTOCOPY_DOUBLE' : 'PHOTOCOPY_SINGLE';
   const duplexMode: 'SIMPLEX' | 'DUPLEX' = isDouble ? 'DUPLEX' : 'SIMPLEX';
 
-  // Total printed pages = pages per copy × copies (each side printed counts as 1 printed page/impression)
   const totalPrintedPages = pagesPerCopy * copies;
-  // Physical A4 sheets used: double-sided uses ceil(pages / 2) sheets per set!
   const actualSheetsUsed = computeActualSheets(pagesPerCopy, copies, duplexMode);
 
   const defaultRatePaise = isDouble ? rates.photocopy_double_paise : rates.photocopy_single_paise;
@@ -593,11 +1059,7 @@ export function createManualPhotocopyEntry(input: CreateManualPhotocopyInput): {
       ? Math.round(input.ratePerPagePaise)
       : defaultRatePaise;
 
-  // For single-side photocopy: charged per printed page; for double-side photocopy: rate per double-sided sheet (or per page if single)
-  // Wait: the prompt states "Rate per page, Total amount" under Manual Photocopy Entry.
-  // Using totalPrintedPages * ratePaise when rate is per page is transparent and exact, and matches preview in UI.
   const amountPaise = totalPrintedPages * ratePaise;
-
   const entryDate = isValidYmd(input.entryDate) ? input.entryDate : toIstDateString(new Date());
   const printerName = settings.selected_printer_name || 'Brother DCP-B7640DWB';
   const entryCode = generateAccountingEntryCode('CPY');
@@ -608,9 +1070,11 @@ export function createManualPhotocopyEntry(input: CreateManualPhotocopyInput): {
       printer_role, printer_name, color_mode, duplex_mode, paper_size,
       copies, pages_per_copy, total_printed_pages, actual_sheets_used,
       passport_photos_count, pvc_cards_count, photo_4x6_sheets_count,
-      rate_paise, amount_paise, payment_mode, print_status,
-      verification_level, hardware_reconciled, notes, created_by_admin, entry_date
-    ) VALUES (?, ?, 'MANUAL_PHOTOCOPY', ?, ?, 'BROTHER_A4', ?, 'BW', ?, 'A4', ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, 'COMPLETED', 'CONFIRMED_MANUAL', ?, ?, ?, ?)`,
+      rate_paise, amount_paise, payment_mode,
+      payment_verification_status, payment_verified_at, payment_verified_by,
+      physical_confirmed, needs_admin_review, review_reason,
+      print_status, verification_level, hardware_reconciled, notes, created_by_admin, entry_date
+    ) VALUES (?, ?, 'MANUAL_PHOTOCOPY', ?, ?, 'BROTHER_A4', ?, 'BW', ?, 'A4', ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'COMPLETED', 'CONFIRMED_MANUAL', ?, ?, ?, ?)`,
   ).run(
     entryCode,
     dedupeKey,
@@ -624,7 +1088,12 @@ export function createManualPhotocopyEntry(input: CreateManualPhotocopyInput): {
     actualSheetsUsed,
     ratePaise,
     amountPaise,
-    input.paymentMode,
+    paymentMode,
+    payVer.status,
+    payVer.verifiedAt,
+    payVer.verifiedBy,
+    payVer.needsAdminReview,
+    payVer.reviewReason,
     input.hardwareReconciled ? 1 : 0,
     (input.notes || '').trim().slice(0, 300) ||
       `${isDouble ? 'Double-side' : 'Single-side'} Brother Photocopy (${pagesPerCopy} orig × ${copies} sets)`,
@@ -642,7 +1111,8 @@ export function createManualPhotocopyEntry(input: CreateManualPhotocopyInput): {
     actual_sheets_used: actualSheetsUsed,
     rate_paise: ratePaise,
     amount_paise: amountPaise,
-    payment_mode: input.paymentMode,
+    payment_mode: paymentMode,
+    payment_verification_status: payVer.status,
     hardware_reconciled: Boolean(input.hardwareReconciled),
   });
 
@@ -662,7 +1132,9 @@ export interface CreateManualServiceEntryInput {
   photo4x6SheetsCount?: number;
   ratePaise: number;
   amountPaise?: number;
-  paymentMode: 'CASH' | 'UPI_QR';
+  paymentMode: 'CASH' | 'UPI_QR' | 'UNPAID';
+  cashConfirmed?: boolean;
+  upiVerified?: boolean;
   notes?: string;
   entryDate?: string;
   idempotencyKey?: string;
@@ -673,6 +1145,14 @@ export function createManualServiceEntry(input: CreateManualServiceEntryInput): 
   entry: AccountingEntryRow;
   duplicate: boolean;
 } {
+  const paymentMode = parseStrictPaymentMode(input.paymentMode) as 'CASH' | 'UPI_QR' | 'UNPAID';
+  const payVer = resolvePaymentVerification({
+    paymentMode,
+    cashConfirmed: input.cashConfirmed,
+    upiVerified: input.upiVerified,
+    actorAdmin: input.adminName,
+  });
+
   const dedupeKey = input.idempotencyKey
     ? `MANUAL:${input.idempotencyKey.trim().slice(0, 120)}`
     : `MANUAL:${crypto.randomUUID()}`;
@@ -726,9 +1206,11 @@ export function createManualServiceEntry(input: CreateManualServiceEntryInput): 
       printer_role, printer_name, color_mode, duplex_mode, paper_size,
       copies, pages_per_copy, total_printed_pages, actual_sheets_used,
       passport_photos_count, pvc_cards_count, photo_4x6_sheets_count,
-      rate_paise, amount_paise, payment_mode, print_status,
-      verification_level, hardware_reconciled, notes, created_by_admin, entry_date
-    ) VALUES (?, ?, 'MANUAL_ENTRY', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'COMPLETED', 'CONFIRMED_MANUAL', 0, ?, ?, ?)`,
+      rate_paise, amount_paise, payment_mode,
+      payment_verification_status, payment_verified_at, payment_verified_by,
+      physical_confirmed, needs_admin_review, review_reason,
+      print_status, verification_level, hardware_reconciled, notes, created_by_admin, entry_date
+    ) VALUES (?, ?, 'MANUAL_ENTRY', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, 'COMPLETED', 'CONFIRMED_MANUAL', 0, ?, ?, ?)`,
   ).run(
     entryCode,
     dedupeKey,
@@ -748,7 +1230,12 @@ export function createManualServiceEntry(input: CreateManualServiceEntryInput): 
     photo4x6SheetsCount,
     ratePaise,
     amountPaise,
-    input.paymentMode,
+    paymentMode,
+    payVer.status,
+    payVer.verifiedAt,
+    payVer.verifiedBy,
+    payVer.needsAdminReview,
+    payVer.reviewReason,
     (input.notes || '').trim().slice(0, 300) || `Walk-in ${SERVICE_LABELS[input.serviceType].en}`,
     input.adminName,
     entryDate,
@@ -760,9 +1247,77 @@ export function createManualServiceEntry(input: CreateManualServiceEntryInput): 
     service_type: created.service_type,
     amount_paise: created.amount_paise,
     payment_mode: created.payment_mode,
+    payment_verification_status: created.payment_verification_status,
   });
 
   return { entry: created, duplicate: false };
+}
+
+/**
+ * Explicit Admin payment verification action (audit-logged).
+ * Never silently marks cash received or UPI verified without explicit flags.
+ */
+export function verifyAccountingEntryPayment(input: {
+  entryId: number;
+  paymentMode: 'CASH' | 'UPI_QR' | 'UNPAID' | 'INTERNAL_TEST';
+  cashConfirmed?: boolean;
+  upiVerified?: boolean;
+  referenceNote?: string;
+  adminName: string;
+}): AccountingEntryRow {
+  const existing = db.prepare('SELECT * FROM accounting_entries WHERE id = ?').get(input.entryId) as
+    | AccountingEntryRow
+    | undefined;
+  if (!existing) {
+    throw new Error('Accounting entry not found');
+  }
+
+  const paymentMode = parseStrictPaymentMode(input.paymentMode, { allowInternalTest: true });
+  const payVer = resolvePaymentVerification({
+    paymentMode,
+    cashConfirmed: input.cashConfirmed,
+    upiVerified: input.upiVerified,
+    actorAdmin: input.adminName,
+  });
+
+  const cleanRef = (input.referenceNote || '').trim().slice(0, 180);
+  const nextNotes = cleanRef
+    ? `${existing.notes || ''} [Payment ${payVer.status}: ${cleanRef}]`.trim().slice(0, 450)
+    : existing.notes;
+
+  db.prepare(
+    `UPDATE accounting_entries
+     SET payment_mode = ?,
+         payment_verification_status = ?,
+         payment_verified_at = ?,
+         payment_verified_by = ?,
+         needs_admin_review = ?,
+         review_reason = ?,
+         notes = ?,
+         updated_at = datetime('now')
+     WHERE id = ?`,
+  ).run(
+    paymentMode,
+    payVer.status,
+    payVer.verifiedAt,
+    payVer.verifiedBy,
+    payVer.needsAdminReview,
+    payVer.reviewReason,
+    nextNotes,
+    existing.id,
+  );
+
+  const updated = db.prepare('SELECT * FROM accounting_entries WHERE id = ?').get(existing.id) as AccountingEntryRow;
+  logAudit('ADMIN', input.adminName, 'ACCOUNTING_PAYMENT_VERIFIED', null, {
+    entry_code: updated.entry_code,
+    previous_mode: existing.payment_mode,
+    previous_verification: existing.payment_verification_status,
+    new_mode: updated.payment_mode,
+    new_verification: updated.payment_verification_status,
+    reference_note: cleanRef,
+  });
+
+  return updated;
 }
 
 export function resolveDatePreset(params: {
@@ -932,7 +1487,30 @@ export interface UnifiedAccountingEntry extends AccountingEntryRow {
 }
 
 function isCountedSuccess(e: AccountingEntryRow): boolean {
-  return e.print_status !== 'FAILED' && e.print_status !== 'CANCELLED' && e.payment_mode !== 'INTERNAL_TEST';
+  if (e.payment_mode === 'INTERNAL_TEST') return false;
+  if (e.print_status !== 'COMPLETED') return false;
+  if (e.source_type === 'PVC_STUDIO') {
+    return Boolean(e.physical_confirmed) && e.verification_level === 'CONFIRMED_MANUAL';
+  }
+  return true;
+}
+
+function isVerifiedCollectedCash(e: AccountingEntryRow): boolean {
+  return (
+    e.payment_mode === 'CASH' &&
+    e.payment_verification_status === 'CASH_CONFIRMED' &&
+    e.print_status !== 'FAILED' &&
+    e.print_status !== 'CANCELLED'
+  );
+}
+
+function isVerifiedCollectedUpi(e: AccountingEntryRow): boolean {
+  return (
+    e.payment_mode === 'UPI_QR' &&
+    e.payment_verification_status === 'UPI_VERIFIED' &&
+    e.print_status !== 'FAILED' &&
+    e.print_status !== 'CANCELLED'
+  );
 }
 
 function deriveAvirajSourceApp(e: AccountingEntryRow): {
@@ -961,8 +1539,10 @@ function mapExternalSpoolerJobToEntry(j: UniversalSpoolerJobRow): UnifiedAccount
   const passportPhotosCount = isPassport ? j.actual_sheets_used * 9 : 0;
   const pvcCardsCount = isPvc ? j.copies : 0;
   const photo4x6SheetsCount = is4x6 ? j.actual_sheets_used : 0;
+  const isVerifiedPay =
+    j.payment_verification_status === 'CASH_CONFIRMED' || j.payment_verification_status === 'UPI_VERIFIED';
   const effectiveAmountPaise =
-    j.payment_mode === 'CASH' || j.payment_mode === 'UPI_QR' ? j.recorded_amount_paise : 0;
+    (j.payment_mode === 'CASH' || j.payment_mode === 'UPI_QR') && isVerifiedPay ? j.recorded_amount_paise : 0;
   const unitRatePaise =
     j.actual_sheets_used > 0 ? Math.round(j.estimated_amount_paise / j.actual_sheets_used) : j.estimated_amount_paise;
   const noteParts = [
@@ -993,6 +1573,14 @@ function mapExternalSpoolerJobToEntry(j: UniversalSpoolerJobRow): UnifiedAccount
     rate_paise: unitRatePaise,
     amount_paise: effectiveAmountPaise,
     payment_mode: j.payment_mode,
+    payment_verification_status: j.payment_verification_status || 'UNPAID',
+    payment_verified_at: j.payment_verified_at || null,
+    payment_verified_by: j.payment_verified_by || null,
+    physical_confirmed: 0,
+    physical_confirmed_at: null,
+    physical_confirmed_by: null,
+    needs_admin_review: j.needs_admin_review || 0,
+    review_reason: j.review_reason || null,
     print_status: j.job_status,
     verification_level: j.verification_level,
     hardware_reconciled: 0,
@@ -1011,7 +1599,8 @@ function mapExternalSpoolerJobToEntry(j: UniversalSpoolerJobRow): UnifiedAccount
 }
 
 function aggregateMetrics(entries: UnifiedAccountingEntry[]) {
-  let total_print_jobs = 0;
+  let successful_print_jobs = 0;
+  let total_pending_jobs = 0;
   let total_printed_pages = 0;
   let total_a4_sheets = 0;
   let total_a4_pages = 0;
@@ -1023,10 +1612,17 @@ function aggregateMetrics(entries: UnifiedAccountingEntry[]) {
   let total_other_photos = 0;
   let total_failed_print_jobs = 0;
   let total_cancelled_print_jobs = 0;
+  let pending_physical_confirmation_jobs = 0;
+
   let total_revenue_paise = 0;
-  let cash_collection_paise = 0;
-  let upi_collection_paise = 0;
+  let verified_cash_collection_paise = 0;
+  let verified_upi_collection_paise = 0;
   let unpaid_paise = 0;
+  let pending_payment_verification_paise = 0;
+  let pending_payment_verification_count = 0;
+  let advance_verified_payment_paise = 0;
+  let legacy_review_count = 0;
+  let legacy_review_paise = 0;
 
   let jobs_submitted = 0;
   let pages_spooled = 0;
@@ -1034,11 +1630,14 @@ function aggregateMetrics(entries: UnifiedAccountingEntry[]) {
   let hardware_reconciled_photocopies = 0;
 
   for (const e of entries) {
+    if (e.payment_mode === 'INTERNAL_TEST') {
+      continue;
+    }
+
     if (e.print_status === 'CANCELLED') {
       total_cancelled_print_jobs += 1;
       continue;
     }
-    total_print_jobs += 1;
 
     if (
       e.origin_channel === 'EXTERNAL_APP' ||
@@ -1054,8 +1653,72 @@ function aggregateMetrics(entries: UnifiedAccountingEntry[]) {
       continue;
     }
 
-    if (!isCountedSuccess(e)) continue;
+    const monetaryAmount =
+      e.origin_channel === 'EXTERNAL_APP'
+        ? e.amount_paise > 0
+          ? e.amount_paise
+          : e.estimated_amount_paise || 0
+        : e.amount_paise;
 
+    // Separate payment verification accounting (applies to non-failed, non-cancelled jobs)
+    const isCompletedSuccess = isCountedSuccess(e);
+    if (isVerifiedCollectedCash(e)) {
+      if (isCompletedSuccess) {
+        verified_cash_collection_paise += e.amount_paise;
+      } else {
+        advance_verified_payment_paise += e.amount_paise;
+      }
+    } else if (isVerifiedCollectedUpi(e)) {
+      if (isCompletedSuccess) {
+        verified_upi_collection_paise += e.amount_paise;
+      } else {
+        advance_verified_payment_paise += e.amount_paise;
+      }
+    } else if (e.payment_mode === 'UNPAID' || e.payment_verification_status === 'UNPAID') {
+      unpaid_paise += monetaryAmount;
+    } else if (e.payment_verification_status === 'PENDING_VERIFICATION') {
+      pending_payment_verification_count += 1;
+      pending_payment_verification_paise += monetaryAmount;
+    } else if (e.payment_verification_status === 'LEGACY_REVIEW' || e.needs_admin_review === 1) {
+      legacy_review_count += 1;
+      legacy_review_paise += monetaryAmount;
+    }
+
+    // Track spooler progress separately from confirmed physical completion
+    if (
+      (e.origin_channel === 'EXTERNAL_APP' ||
+        e.source_type === 'ORDER_A4' ||
+        e.source_type === 'PVC_STUDIO' ||
+        e.source_type === 'PASSPORT_STUDIO') &&
+      (e.verification_level === 'SPOOLED' ||
+        e.verification_level === 'PRINTER_REPORTED' ||
+        e.verification_level === 'CONFIRMED_MANUAL')
+    ) {
+      pages_spooled += e.total_printed_pages;
+    }
+
+    // PVC jobs require explicit manual physical confirmation to count as completed
+    if (e.source_type === 'PVC_STUDIO' && !e.physical_confirmed) {
+      total_pending_jobs += 1;
+      pending_physical_confirmation_jobs += 1;
+      continue;
+    }
+
+    if (isPendingPrintStatus(e.print_status)) {
+      total_pending_jobs += 1;
+      if (e.print_status === 'SPOOLER_DELIVERED' || e.source_type === 'PVC_STUDIO') {
+        pending_physical_confirmation_jobs += 1;
+      }
+      continue;
+    }
+
+    if (!isCompletedSuccess) {
+      total_pending_jobs += 1;
+      continue;
+    }
+
+    // Confirmed successful print totals ONLY
+    successful_print_jobs += 1;
     total_printed_pages += e.total_printed_pages;
     if (e.paper_size.toUpperCase() === 'A4') {
       total_a4_sheets += e.actual_sheets_used;
@@ -1080,28 +1743,14 @@ function aggregateMetrics(entries: UnifiedAccountingEntry[]) {
       total_other_photos += e.total_printed_pages;
     }
 
+    // Confirmed revenue = only completed non-failed/non-cancelled customer jobs
     total_revenue_paise += e.amount_paise;
-    if (e.payment_mode === 'CASH') cash_collection_paise += e.amount_paise;
-    else if (e.payment_mode === 'UPI_QR') upi_collection_paise += e.amount_paise;
-    else if (e.payment_mode === 'UNPAID') {
-      unpaid_paise += e.origin_channel === 'EXTERNAL_APP' ? e.estimated_amount_paise || 0 : e.amount_paise;
-    }
-
-    if (
-      (e.origin_channel === 'EXTERNAL_APP' ||
-        e.source_type === 'ORDER_A4' ||
-        e.source_type === 'PVC_STUDIO' ||
-        e.source_type === 'PASSPORT_STUDIO') &&
-      (e.verification_level === 'SPOOLED' ||
-        e.verification_level === 'PRINTER_REPORTED' ||
-        e.verification_level === 'CONFIRMED_MANUAL')
-    ) {
-      pages_spooled += e.total_printed_pages;
-    }
   }
 
   return {
-    total_print_jobs,
+    total_print_jobs: successful_print_jobs,
+    successful_print_jobs,
+    total_pending_jobs,
     total_printed_pages,
     total_a4_sheets,
     total_a4_pages,
@@ -1113,10 +1762,18 @@ function aggregateMetrics(entries: UnifiedAccountingEntry[]) {
     total_other_photos,
     total_failed_print_jobs,
     total_cancelled_print_jobs,
+    pending_physical_confirmation_jobs,
     total_revenue_paise,
-    cash_collection_paise,
-    upi_collection_paise,
+    cash_collection_paise: verified_cash_collection_paise,
+    verified_cash_collection_paise,
+    upi_collection_paise: verified_upi_collection_paise,
+    verified_upi_collection_paise,
     unpaid_paise,
+    pending_payment_verification_paise,
+    pending_payment_verification_count,
+    advance_verified_payment_paise,
+    legacy_review_count,
+    legacy_review_paise,
     jobs_submitted,
     pages_spooled,
     confirmed_manual_photocopies,
@@ -1315,9 +1972,13 @@ export function queryAccountingOverview(rawFilters: AccountingQueryFilters = {})
       total_pvc_cards: agg.total_pvc_cards,
       total_failed_jobs: agg.total_failed_print_jobs,
       total_cancelled_jobs: agg.total_cancelled_print_jobs,
+      total_pending_jobs: agg.total_pending_jobs,
+      pending_physical_confirmation_jobs: agg.pending_physical_confirmation_jobs,
       total_revenue_paise: agg.total_revenue_paise,
       cash_collection_paise: agg.cash_collection_paise,
       upi_collection_paise: agg.upi_collection_paise,
+      unpaid_paise: agg.unpaid_paise,
+      pending_payment_verification_paise: agg.pending_payment_verification_paise,
       brother_pages: bAgg.total_printed_pages,
       brother_revenue_paise: bAgg.total_revenue_paise,
       epson_jobs: eAgg.total_print_jobs,
@@ -1569,6 +2230,37 @@ export function queryAccountingOverview(rawFilters: AccountingQueryFilters = {})
       }
     | undefined;
 
+  // Also include customer print_orders awaiting Admin payment verification (not yet in accounting_entries)
+  let pendingOrdersCount = 0;
+  let pendingOrdersPaise = 0;
+  if (
+    (!filterClause.printer || filterClause.printer === 'ALL' || filterClause.printer === 'BROTHER_A4') &&
+    (!filterClause.serviceType || filterClause.serviceType === 'ALL' || filterClause.serviceType === 'CUSTOMER_DOC_PRINT') &&
+    (!filterClause.search || !filterClause.search.trim())
+  ) {
+    const orderPayClauses: string[] = [
+      "o.cancelled_at IS NULL",
+      "o.payment_status IN ('SCREENSHOT_SUBMITTED', 'ADMIN_VERIFICATION_PENDING', 'CASH_PENDING')",
+      "NOT EXISTS (SELECT 1 FROM accounting_entries ae WHERE ae.dedupe_key = ('ORDER:' || o.id))",
+      "date(o.created_at, '+5 hours', '+30 minutes') >= ?",
+      "date(o.created_at, '+5 hours', '+30 minutes') <= ?",
+    ];
+    const orderParams: Array<string | number> = [resolvedRange.dateFrom, resolvedRange.dateTo];
+    if (filterClause.paymentMode && filterClause.paymentMode !== 'ALL') {
+      orderPayClauses.push('o.payment_mode = ?');
+      orderParams.push(filterClause.paymentMode);
+    }
+    const pendingOrdRow = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt, COALESCE(SUM(o.total_amount_paise), 0) AS amt
+         FROM print_orders o
+         WHERE ${orderPayClauses.join(' AND ')}`,
+      )
+      .get(...orderParams) as { cnt: number; amt: number } | undefined;
+    pendingOrdersCount = pendingOrdRow?.cnt || 0;
+    pendingOrdersPaise = pendingOrdRow?.amt || 0;
+  }
+
   return {
     filters: {
       preset: resolvedRange.preset,
@@ -1587,6 +2279,8 @@ export function queryAccountingOverview(rawFilters: AccountingQueryFilters = {})
     rates,
     summary: {
       total_print_jobs: summaryAgg.total_print_jobs,
+      successful_print_jobs: summaryAgg.successful_print_jobs,
+      total_pending_jobs: summaryAgg.total_pending_jobs,
       total_printed_pages: summaryAgg.total_printed_pages,
       total_a4_sheets: summaryAgg.total_a4_sheets,
       total_photocopy_pages: summaryAgg.total_photocopy_pages,
@@ -1596,10 +2290,18 @@ export function queryAccountingOverview(rawFilters: AccountingQueryFilters = {})
       total_photo_4x6_sheets: summaryAgg.total_photo_4x6_sheets,
       total_failed_print_jobs: summaryAgg.total_failed_print_jobs,
       total_cancelled_print_jobs: summaryAgg.total_cancelled_print_jobs,
+      pending_physical_confirmation_jobs: summaryAgg.pending_physical_confirmation_jobs,
       total_revenue_paise: summaryAgg.total_revenue_paise,
-      cash_collection_paise: summaryAgg.cash_collection_paise,
-      upi_collection_paise: summaryAgg.upi_collection_paise,
+      cash_collection_paise: summaryAgg.verified_cash_collection_paise,
+      verified_cash_collection_paise: summaryAgg.verified_cash_collection_paise,
+      upi_collection_paise: summaryAgg.verified_upi_collection_paise,
+      verified_upi_collection_paise: summaryAgg.verified_upi_collection_paise,
       unpaid_paise: summaryAgg.unpaid_paise,
+      pending_payment_verification_paise: summaryAgg.pending_payment_verification_paise + pendingOrdersPaise,
+      pending_payment_verification_count: summaryAgg.pending_payment_verification_count + pendingOrdersCount,
+      advance_verified_payment_paise: summaryAgg.advance_verified_payment_paise,
+      legacy_review_count: summaryAgg.legacy_review_count,
+      legacy_review_paise: summaryAgg.legacy_review_paise,
     },
     by_printer: {
       brother: {

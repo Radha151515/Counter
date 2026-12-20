@@ -8,7 +8,13 @@ import {
   type UniversalPrintCategory,
   type UniversalSpoolerJobRow,
 } from './db.ts';
-import { classifyPrinterRole, computeActualSheets, toIstDateString } from './accounting.ts';
+import {
+  classifyPrinterRole,
+  computeActualSheets,
+  parseStrictPaymentMode,
+  resolvePaymentVerification,
+  toIstDateString,
+} from './accounting.ts';
 
 export const UNIVERSAL_CATEGORY_META: Record<
   UniversalPrintCategory,
@@ -636,6 +642,8 @@ export function updateUniversalSpoolerJob(params: {
   id: number;
   adminName: string;
   paymentMode?: 'CASH' | 'UPI_QR' | 'UNPAID' | 'INTERNAL_TEST';
+  cashConfirmed?: boolean;
+  upiVerified?: boolean;
   recordedAmountRupees?: number;
   classificationCategory?: UniversalPrintCategory;
   notes?: string;
@@ -645,7 +653,26 @@ export function updateUniversalSpoolerJob(params: {
     .get(params.id) as UniversalSpoolerJobRow | undefined;
   if (!existing) throw new Error('MONITORED_JOB_NOT_FOUND');
 
-  const nextPayment = params.paymentMode || existing.payment_mode;
+  const nextPayment =
+    params.paymentMode !== undefined
+      ? parseStrictPaymentMode(params.paymentMode, { allowInternalTest: true })
+      : existing.payment_mode;
+  const payVer =
+    params.paymentMode !== undefined || params.cashConfirmed !== undefined || params.upiVerified !== undefined
+      ? resolvePaymentVerification({
+          paymentMode: nextPayment,
+          cashConfirmed: params.cashConfirmed,
+          upiVerified: params.upiVerified,
+          actorAdmin: params.adminName,
+        })
+      : {
+          status: existing.payment_verification_status || 'UNPAID',
+          verifiedAt: existing.payment_verified_at || null,
+          verifiedBy: existing.payment_verified_by || null,
+          needsAdminReview: existing.needs_admin_review || 0,
+          reviewReason: existing.review_reason || null,
+        };
+
   const nextCategory =
     params.classificationCategory && ALL_UNIVERSAL_CATEGORIES.includes(params.classificationCategory)
       ? params.classificationCategory
@@ -667,13 +694,30 @@ export function updateUniversalSpoolerJob(params: {
   db.prepare(
     `UPDATE universal_spooler_jobs
      SET payment_mode = ?,
+         payment_verification_status = ?,
+         payment_verified_at = ?,
+         payment_verified_by = ?,
+         needs_admin_review = ?,
+         review_reason = ?,
          recorded_amount_paise = ?,
          classification_category = ?,
          accounting_service_type = ?,
          notes = ?,
          updated_at = datetime('now')
      WHERE id = ?`,
-  ).run(nextPayment, nextRecordedPaise, nextCategory, nextServiceType, nextNotes, existing.id);
+  ).run(
+    nextPayment,
+    payVer.status,
+    payVer.verifiedAt,
+    payVer.verifiedBy,
+    payVer.needsAdminReview,
+    payVer.reviewReason,
+    nextRecordedPaise,
+    nextCategory,
+    nextServiceType,
+    nextNotes,
+    existing.id,
+  );
 
   const updated = db
     .prepare('SELECT * FROM universal_spooler_jobs WHERE id = ?')
@@ -682,6 +726,7 @@ export function updateUniversalSpoolerJob(params: {
   logAudit('ADMIN', params.adminName, 'UNIVERSAL_MONITOR_JOB_UPDATED', null, {
     monitor_code: existing.monitor_code,
     payment_mode: updated.payment_mode,
+    payment_verification_status: updated.payment_verification_status,
     recorded_amount_paise: updated.recorded_amount_paise,
     classification_category: updated.classification_category,
   });

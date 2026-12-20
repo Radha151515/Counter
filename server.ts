@@ -34,6 +34,7 @@ import {
   permanentlyDeleteLibraryDocument,
   restoreLibraryBackupZip,
   searchLibraryDocuments,
+  syncLibraryPrintLinkStatus,
   updateLibraryDocumentMetadata,
 } from './server/library.ts';
 import {
@@ -48,11 +49,15 @@ import {
   createManualPhotocopyEntry,
   createManualServiceEntry,
   isValidYmd,
+  parseStrictPaymentMode,
   queryAccountingOverview,
+  reconcilePvcSessionGroup,
   recordDirectJobAccounting,
   recordOrderAccounting,
   recordPvcJobAccounting,
+  resolvePaymentVerification,
   toIstDateString,
+  verifyAccountingEntryPayment,
   type AccountingQueryFilters,
 } from './server/accounting.ts';
 import {
@@ -1230,6 +1235,7 @@ app.post('/api/admin/orders/:id/verify-payment-and-print', requireAdminAuth, (re
       printStatus: 'QUEUED',
       verificationLevel: 'SUBMITTED',
       actorAdmin: adminName,
+      upiVerified: true,
     });
 
     return { ok: true, print_job_id: Number(jobInfo.lastInsertRowid), assigned_printer: targetPrinter };
@@ -1336,6 +1342,7 @@ app.post('/api/admin/orders/:id/received-cash-and-print', requireAdminAuth, (req
       printStatus: 'QUEUED',
       verificationLevel: 'SUBMITTED',
       actorAdmin: adminName,
+      cashConfirmed: true,
     });
 
     return { ok: true, print_job_id: Number(jobInfo.lastInsertRowid), assigned_printer: targetPrinter };
@@ -1455,6 +1462,7 @@ app.post('/api/admin/orders/:id/retry-print', requireAdminAuth, (req: AdminAuthe
       printStatus: 'QUEUED',
       verificationLevel: 'SUBMITTED',
       actorAdmin: adminName,
+      allowRetry: true,
     });
   });
 
@@ -1479,9 +1487,24 @@ app.post('/api/admin/orders/:id/cancel', requireAdminAuth, (req: AdminAuthedRequ
 
     db.prepare(
       `UPDATE print_orders
-       SET cancelled_at = datetime('now'), payment_status = 'EXPIRED', updated_at = datetime('now')
+       SET cancelled_at = datetime('now'),
+           payment_status = 'EXPIRED',
+           print_status = CASE WHEN print_status IN ('COMPLETED') THEN print_status ELSE 'FAILED' END,
+           print_error_message = 'Cancelled by Admin',
+           updated_at = datetime('now')
        WHERE id = ?`,
     ).run(orderId);
+
+    db.prepare(
+      `UPDATE print_jobs
+       SET job_status = 'FAILED', spooler_message = 'Cancelled by Admin', updated_at = datetime('now')
+       WHERE order_id = ? AND job_status NOT IN ('COMPLETED')`,
+    ).run(orderId);
+
+    recordOrderAccounting(orderId, {
+      printStatus: 'CANCELLED',
+      actorAdmin: adminName,
+    });
 
     logAudit('ADMIN', adminName, 'CANCEL_ORDER', orderId, { order_code: order.order_code });
   });
@@ -1746,6 +1769,15 @@ app.post('/api/admin/pvc-print/dispatch', requireAdminAuth, upload.single('card_
       return;
     }
 
+    const isTestCalibration = side === 'TEST' || docType === 'TEST_CALIBRATION';
+    let pvcPaymentMode: 'CASH' | 'UPI_QR' | 'UNPAID' | undefined;
+    if (!isTestCalibration) {
+      // Strict validation: never silently default missing/invalid payment_mode to CASH
+      pvcPaymentMode = parseStrictPaymentMode(b.payment_mode) as 'CASH' | 'UPI_QR' | 'UNPAID';
+    }
+    const cashConfirmed = String(b.cash_confirmed) === 'true' || b.cash_confirmed === true;
+    const upiVerified = String(b.upi_verified) === 'true' || b.upi_verified === true;
+
     const assignedPrinter = String(b.printer_name || s.pvc_printer_name || 'EPSON L8050 Series').trim().slice(0, 120);
     const printQuality = ['STANDARD', 'HIGH', 'BEST_PHOTO'].includes(String(b.print_quality))
       ? String(b.print_quality)
@@ -1776,17 +1808,19 @@ app.post('/api/admin/pvc-print/dispatch', requireAdminAuth, upload.single('card_
       preset: 'EPSON_L8050_PVC',
       dimensions_mm: '86x54',
       dpi: 300,
+      payment_mode: isTestCalibration ? 'INTERNAL_TEST' : pvcPaymentMode,
     });
 
     const created = db.prepare('SELECT * FROM pvc_print_jobs WHERE id = ?').get(jobId) as PvcPrintJobRow;
-    const rawPvcPay = String(b.payment_mode || 'CASH').toUpperCase();
-    const pvcPaymentMode: 'CASH' | 'UPI_QR' | 'UNPAID' =
-      rawPvcPay === 'UPI_QR' ? 'UPI_QR' : rawPvcPay === 'UNPAID' ? 'UNPAID' : 'CASH';
-    recordPvcJobAccounting(created, {
-      paymentMode: pvcPaymentMode,
-      verificationLevel: 'SUBMITTED',
-      actorAdmin: adminName,
-    });
+    if (!isTestCalibration && pvcPaymentMode) {
+      recordPvcJobAccounting(created, {
+        paymentMode: pvcPaymentMode,
+        cashConfirmed,
+        upiVerified,
+        verificationLevel: 'SUBMITTED',
+        actorAdmin: adminName,
+      });
+    }
 
     res.status(201).json({
       job: {
@@ -1833,6 +1867,7 @@ app.post('/api/admin/pvc-print/:id/confirm-physical', requireAdminAuth, (req: Ad
     verificationLevel: 'CONFIRMED_MANUAL',
     actorAdmin: adminName,
   });
+  syncLibraryPrintLinkStatus('PVC_JOB', jobId, 'COMPLETED', true);
   res.json({ job: { ...updated, physical_confirmed: Boolean(updated.physical_confirmed) } });
 });
 
@@ -1842,6 +1877,10 @@ app.post('/api/admin/pvc-print/:id/cancel', requireAdminAuth, (req: AdminAuthedR
   const row = db.prepare('SELECT * FROM pvc_print_jobs WHERE id = ?').get(jobId) as PvcPrintJobRow | undefined;
   if (!row) {
     res.status(404).json({ error: 'PVC_JOB_NOT_FOUND' });
+    return;
+  }
+  if (row.physical_confirmed) {
+    res.status(409).json({ error: 'CANNOT_CANCEL_PHYSICALLY_CONFIRMED_PVC_JOB' });
     return;
   }
   if (['SPOOLER_SUBMITTED', 'SPOOLER_DELIVERED'].includes(row.spooler_status)) {
@@ -1856,6 +1895,8 @@ app.post('/api/admin/pvc-print/:id/cancel', requireAdminAuth, (req: AdminAuthedR
   ).run(jobId);
   deletePrivateFileIfExists(PVC_EPHEMERAL_DIR, row.ephemeral_pdf_relpath);
   recordPvcJobAccounting(jobId, { actorAdmin: adminName });
+  reconcilePvcSessionGroup(row.session_group_id);
+  syncLibraryPrintLinkStatus('PVC_JOB', jobId, 'CANCELLED', false);
   logAudit('ADMIN', adminName, 'PVC_PRINT_CANCELLED', null, { pvc_job_id: jobId, job_code: row.job_code });
   res.json({ ok: true });
 });
@@ -1958,6 +1999,11 @@ app.post('/api/admin/passport-print/dispatch', requireAdminAuth, upload.single('
       : s.epson_passport_quality || 'BEST_PHOTO';
     const copies = Math.max(1, Math.min(20, Number(b.copies || 1)));
 
+    // Strict payment mode validation before inserting direct print job
+    const passPaymentMode = parseStrictPaymentMode(b.payment_mode) as 'CASH' | 'UPI_QR' | 'UNPAID';
+    const cashConfirmed = String(b.cash_confirmed) === 'true' || b.cash_confirmed === true;
+    const upiVerified = String(b.upi_verified) === 'true' || b.upi_verified === true;
+
     const jobCode = `PASS-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
     const relpath = `${jobCode}.pdf`;
     writePrivateFile(DIRECT_JOBS_DIR, relpath, file.buffer);
@@ -1980,16 +2026,16 @@ app.post('/api/admin/passport-print/dispatch', requireAdminAuth, upload.single('
       paper_size: paperSize,
       copies,
       quality,
+      payment_mode: passPaymentMode,
     });
 
     const created = db.prepare('SELECT * FROM direct_print_jobs WHERE id = ?').get(jobId) as DirectPrintJobRow;
-    const rawPassPay = String(b.payment_mode || 'CASH').toUpperCase();
-    const passPaymentMode: 'CASH' | 'UPI_QR' | 'UNPAID' =
-      rawPassPay === 'UPI_QR' ? 'UPI_QR' : rawPassPay === 'UNPAID' ? 'UNPAID' : 'CASH';
     const photosPerSheet = Math.max(1, Math.min(36, Number(b.photos_per_sheet || 9)));
     recordDirectJobAccounting(created, {
       photosPerSheet,
       paymentMode: passPaymentMode,
+      cashConfirmed,
+      upiVerified,
       verificationLevel: 'SUBMITTED',
       actorAdmin: adminName,
     });
@@ -2067,6 +2113,11 @@ app.post('/api/admin/scanner-print/dispatch', requireAdminAuth, upload.single('s
       ? String(b.print_quality)
       : s.brother_print_quality || 'STANDARD_BW';
 
+    // Strict payment mode validation before inserting direct print job
+    const paymentMode = parseStrictPaymentMode(b.payment_mode) as 'CASH' | 'UPI_QR' | 'UNPAID';
+    const cashConfirmed = String(b.cash_confirmed) === 'true' || b.cash_confirmed === true;
+    const upiVerified = String(b.upi_verified) === 'true' || b.upi_verified === true;
+
     const jobCode = `WASCN-${new Date().toISOString().slice(0, 10).replace(/-/g, '')}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
     const relpath = `${jobCode}.pdf`;
     writePrivateFile(DIRECT_JOBS_DIR, relpath, file.buffer);
@@ -2091,18 +2142,18 @@ app.post('/api/admin/scanner-print/dispatch', requireAdminAuth, upload.single('s
       page_count: pageCount,
       copies,
       duplex_mode: duplexMode,
+      payment_mode: paymentMode,
     });
 
     const created = db.prepare('SELECT * FROM direct_print_jobs WHERE id = ?').get(jobId) as DirectPrintJobRow;
-    const rawPay = String(b.payment_mode || 'CASH').toUpperCase();
-    const paymentMode: 'CASH' | 'UPI_QR' | 'UNPAID' =
-      rawPay === 'UPI_QR' ? 'UPI_QR' : rawPay === 'UNPAID' ? 'UNPAID' : 'CASH';
 
     recordDirectJobAccounting(created, {
       pagesPerCopy: pageCount,
       duplexMode,
       notesOverride: `WhatsApp Document Scanner (${pageCount} A4 page${pageCount === 1 ? '' : 's'})`,
       paymentMode,
+      cashConfirmed,
+      upiVerified,
       verificationLevel: 'SUBMITTED',
       actorAdmin: adminName,
     });
@@ -2148,7 +2199,8 @@ app.post('/api/admin/direct-print/:id/retry', requireAdminAuth, (req: AdminAuthe
      WHERE id = ?`,
   ).run(nextPrinter, jobId);
 
-  recordDirectJobAccounting(jobId, { verificationLevel: 'SUBMITTED', actorAdmin: adminName });
+  recordDirectJobAccounting(jobId, { verificationLevel: 'SUBMITTED', actorAdmin: adminName, allowRetry: true });
+  syncLibraryPrintLinkStatus('DIRECT_JOB', jobId, 'QUEUED', false);
 
   logAudit('ADMIN', adminName, 'DIRECT_JOB_RETRIED', null, {
     direct_job_id: jobId,
@@ -2177,6 +2229,7 @@ app.post('/api/admin/direct-print/:id/cancel', requireAdminAuth, (req: AdminAuth
   ).run(jobId);
   deletePrivateFileIfExists(DIRECT_JOBS_DIR, row.pdf_relpath);
   recordDirectJobAccounting(jobId, { actorAdmin: adminName });
+  syncLibraryPrintLinkStatus('DIRECT_JOB', jobId, 'CANCELLED', false);
   logAudit('ADMIN', adminName, 'DIRECT_JOB_CANCELLED', null, { direct_job_id: jobId, job_code: row.job_code });
   res.json({ ok: true });
 });
@@ -2421,7 +2474,15 @@ app.post('/api/admin/accounting/rates', requireAdminAuth, (req: AdminAuthedReque
 app.post('/api/admin/accounting/photocopy', requireAdminAuth, (req: AdminAuthedRequest, res) => {
   const adminName = req.adminName || 'AVIRAJ Admin';
   const b = req.body || {};
-  const paymentMode: 'CASH' | 'UPI_QR' = String(b.payment_mode || 'CASH').toUpperCase() === 'UPI_QR' ? 'UPI_QR' : 'CASH';
+  let paymentMode: 'CASH' | 'UPI_QR' | 'UNPAID';
+  try {
+    paymentMode = parseStrictPaymentMode(b.payment_mode) as 'CASH' | 'UPI_QR' | 'UNPAID';
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'INVALID_PAYMENT_MODE' });
+    return;
+  }
+  const cashConfirmed = b.cash_confirmed === true || String(b.cash_confirmed) === 'true';
+  const upiVerified = b.upi_verified === true || String(b.upi_verified) === 'true';
   const hardwareReconciled = Boolean(b.hardware_reconciled);
   const notes = typeof b.notes === 'string' ? b.notes.trim().slice(0, 300) : '';
   const entryDate = isValidYmd(b.entry_date) ? b.entry_date : undefined;
@@ -2451,6 +2512,8 @@ app.post('/api/admin/accounting/photocopy', requireAdminAuth, (req: AdminAuthedR
           setsCopies,
           ratePerPagePaise: ratePaise,
           paymentMode,
+          cashConfirmed,
+          upiVerified,
           hardwareReconciled,
           notes,
           entryDate,
@@ -2473,6 +2536,8 @@ app.post('/api/admin/accounting/photocopy', requireAdminAuth, (req: AdminAuthedR
           setsCopies,
           ratePerPagePaise: ratePaise,
           paymentMode,
+          cashConfirmed,
+          upiVerified,
           hardwareReconciled,
           notes,
           entryDate,
@@ -2494,6 +2559,8 @@ app.post('/api/admin/accounting/photocopy', requireAdminAuth, (req: AdminAuthedR
         setsCopies,
         ratePerPagePaise: ratePaise,
         paymentMode,
+        cashConfirmed,
+        upiVerified,
         hardwareReconciled,
         notes,
         entryDate,
@@ -2536,7 +2603,15 @@ app.post('/api/admin/accounting/manual-entry', requireAdminAuth, (req: AdminAuth
     rawPrinter === 'BROTHER_A4' || rawPrinter === 'EPSON_L8050' ? rawPrinter : 'OTHER';
   const colorMode: 'BW' | 'COLOR' = String(b.color_mode || (printerRole === 'EPSON_L8050' ? 'COLOR' : 'BW')).toUpperCase() === 'COLOR' ? 'COLOR' : 'BW';
   const duplexMode: 'SIMPLEX' | 'DUPLEX' = String(b.duplex_mode || 'SIMPLEX').toUpperCase() === 'DUPLEX' ? 'DUPLEX' : 'SIMPLEX';
-  const paymentMode: 'CASH' | 'UPI_QR' = String(b.payment_mode || 'CASH').toUpperCase() === 'UPI_QR' ? 'UPI_QR' : 'CASH';
+  let paymentMode: 'CASH' | 'UPI_QR' | 'UNPAID';
+  try {
+    paymentMode = parseStrictPaymentMode(b.payment_mode) as 'CASH' | 'UPI_QR' | 'UNPAID';
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'INVALID_PAYMENT_MODE' });
+    return;
+  }
+  const cashConfirmed = b.cash_confirmed === true || String(b.cash_confirmed) === 'true';
+  const upiVerified = b.upi_verified === true || String(b.upi_verified) === 'true';
 
   const rates = getAccountingRates();
   const defaultRate =
@@ -2578,6 +2653,8 @@ app.post('/api/admin/accounting/manual-entry', requireAdminAuth, (req: AdminAuth
       ratePaise,
       amountPaise,
       paymentMode,
+      cashConfirmed,
+      upiVerified,
       notes: typeof b.notes === 'string' ? b.notes : undefined,
       entryDate: isValidYmd(b.entry_date) ? b.entry_date : undefined,
       idempotencyKey: typeof b.idempotency_key === 'string' ? b.idempotency_key : undefined,
@@ -2591,6 +2668,52 @@ app.post('/api/admin/accounting/manual-entry', requireAdminAuth, (req: AdminAuth
     res.status(201).json({ ok: true, entry: r.entry });
   } catch (err) {
     res.status(400).json({ error: err instanceof Error ? err.message : 'MANUAL_ENTRY_FAILED' });
+  }
+});
+
+// Explicit Admin payment verification endpoint (cash received confirmation or UPI bank credit verification)
+app.post('/api/admin/accounting/entries/:id/verify-payment', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const entryId = Number(req.params.id);
+  const b = req.body || {};
+
+  if (!Number.isInteger(entryId) || entryId === 0) {
+    res.status(400).json({ error: 'INVALID_ACCOUNTING_ENTRY_ID' });
+    return;
+  }
+
+  try {
+    const paymentMode = parseStrictPaymentMode(b.payment_mode, { allowInternalTest: true });
+    const cashConfirmed = b.cash_confirmed === true || String(b.cash_confirmed) === 'true';
+    const upiVerified = b.upi_verified === true || String(b.upi_verified) === 'true';
+    const referenceNote = typeof b.reference_note === 'string' ? b.reference_note : '';
+
+    if (entryId < 0) {
+      // External monitored spooler job (negative ID convention in unified ledger)
+      const updated = updateUniversalSpoolerJob({
+        id: Math.abs(entryId),
+        adminName,
+        paymentMode,
+        cashConfirmed,
+        upiVerified,
+        notes: referenceNote || undefined,
+      });
+      res.json({ ok: true, job: updated });
+      return;
+    }
+
+    const updated = verifyAccountingEntryPayment({
+      entryId,
+      paymentMode,
+      cashConfirmed,
+      upiVerified,
+      referenceNote,
+      adminName,
+    });
+    res.json({ ok: true, entry: updated });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'PAYMENT_VERIFICATION_FAILED';
+    res.status(msg.includes('NOT_FOUND') ? 404 : 400).json({ error: msg });
   }
 });
 
@@ -2612,10 +2735,30 @@ app.post('/api/admin/accounting/entries/:id/correct', requireAdminAuth, (req: Ad
     return;
   }
 
-  const nextPaymentMode =
-    b.payment_mode && ['CASH', 'UPI_QR', 'UNPAID'].includes(String(b.payment_mode).toUpperCase())
-      ? String(b.payment_mode).toUpperCase()
-      : existing.payment_mode;
+  let nextPaymentMode: AccountingEntryRow['payment_mode'] = existing.payment_mode;
+  let payVerUpdate = {
+    status: existing.payment_verification_status,
+    verifiedAt: existing.payment_verified_at,
+    verifiedBy: existing.payment_verified_by,
+    needsAdminReview: existing.needs_admin_review,
+    reviewReason: existing.review_reason,
+  };
+  if (b.payment_mode !== undefined && b.payment_mode !== '') {
+    try {
+      nextPaymentMode = parseStrictPaymentMode(b.payment_mode, { allowInternalTest: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'INVALID_PAYMENT_MODE' });
+      return;
+    }
+    const cashConfirmed = b.cash_confirmed === true || String(b.cash_confirmed) === 'true';
+    const upiVerified = b.upi_verified === true || String(b.upi_verified) === 'true';
+    payVerUpdate = resolvePaymentVerification({
+      paymentMode: nextPaymentMode,
+      cashConfirmed,
+      upiVerified,
+      actorAdmin: adminName,
+    });
+  }
   const nextAmountPaise =
     b.amount_rupees !== undefined && b.amount_rupees !== '' && Number.isFinite(Number(b.amount_rupees)) && Number(b.amount_rupees) >= 0
       ? Math.round(Number(b.amount_rupees) * 100)
@@ -2641,6 +2784,11 @@ app.post('/api/admin/accounting/entries/:id/correct', requireAdminAuth, (req: Ad
   db.prepare(
     `UPDATE accounting_entries
      SET payment_mode = ?,
+         payment_verification_status = ?,
+         payment_verified_at = ?,
+         payment_verified_by = ?,
+         needs_admin_review = ?,
+         review_reason = ?,
          amount_paise = ?,
          copies = ?,
          pages_per_copy = ?,
@@ -2649,7 +2797,21 @@ app.post('/api/admin/accounting/entries/:id/correct', requireAdminAuth, (req: Ad
          notes = ?,
          updated_at = datetime('now')
      WHERE id = ?`,
-  ).run(nextPaymentMode, nextAmountPaise, nextCopies, nextPagesPerCopy, nextTotalPages, nextActualSheets, nextNotes, entryId);
+  ).run(
+    nextPaymentMode,
+    payVerUpdate.status,
+    payVerUpdate.verifiedAt,
+    payVerUpdate.verifiedBy,
+    payVerUpdate.needsAdminReview,
+    payVerUpdate.reviewReason,
+    nextAmountPaise,
+    nextCopies,
+    nextPagesPerCopy,
+    nextTotalPages,
+    nextActualSheets,
+    nextNotes,
+    entryId,
+  );
 
   const updated = db.prepare('SELECT * FROM accounting_entries WHERE id = ?').get(entryId) as AccountingEntryRow;
   logAudit('ADMIN', adminName, 'ACCOUNTING_MANUAL_CORRECTION', null, {
@@ -2969,9 +3131,15 @@ app.post('/api/admin/library/documents/:id/print', requireAdminAuth, async (req:
   const paperSize = (validPaperSizes as readonly string[]).includes(rawPaper)
     ? (rawPaper as (typeof validPaperSizes)[number])
     : 'A4';
-  const rawPay = String(b.payment_mode || 'CASH').toUpperCase();
-  const paymentMode: 'CASH' | 'UPI_QR' | 'UNPAID' =
-    rawPay === 'UPI_QR' ? 'UPI_QR' : rawPay === 'UNPAID' ? 'UNPAID' : 'CASH';
+  let paymentMode: 'CASH' | 'UPI_QR' | 'UNPAID';
+  try {
+    paymentMode = parseStrictPaymentMode(b.payment_mode) as 'CASH' | 'UPI_QR' | 'UNPAID';
+  } catch (err) {
+    res.status(400).json({ error: err instanceof Error ? err.message : 'INVALID_PAYMENT_MODE' });
+    return;
+  }
+  const cashConfirmed = b.cash_confirmed === true || String(b.cash_confirmed) === 'true';
+  const upiVerified = b.upi_verified === true || String(b.upi_verified) === 'true';
   const rawService = typeof b.service_type === 'string' ? b.service_type.toUpperCase() : '';
   const serviceType = (ALL_SERVICE_TYPES as readonly string[]).includes(rawService)
     ? (rawService as AccountingServiceType)
@@ -2990,6 +3158,8 @@ app.post('/api/admin/library/documents/:id/print', requireAdminAuth, async (req:
       colorMode: String(b.color_mode || 'MONOCHROME').toUpperCase() === 'COLOR' ? 'COLOR' : 'MONOCHROME',
       serviceType,
       paymentMode,
+      cashConfirmed,
+      upiVerified,
       pvcSide: String(b.pvc_side || 'FRONT').toUpperCase() === 'BACK' ? 'BACK' : 'FRONT',
       photosPerSheet: b.photos_per_sheet ? Number(b.photos_per_sheet) : 9,
       idempotencyKey: typeof b.idempotency_key === 'string' ? b.idempotency_key : undefined,
@@ -3089,11 +3259,19 @@ app.post('/api/admin/accounting/external-jobs/:id/update', requireAdminAuth, (re
     return;
   }
   const b = req.body || {};
-  const rawPay = typeof b.payment_mode === 'string' ? b.payment_mode.toUpperCase() : undefined;
-  const paymentMode =
-    rawPay && ['CASH', 'UPI_QR', 'UNPAID', 'INTERNAL_TEST'].includes(rawPay)
-      ? (rawPay as 'CASH' | 'UPI_QR' | 'UNPAID' | 'INTERNAL_TEST')
-      : undefined;
+  let paymentMode: 'CASH' | 'UPI_QR' | 'UNPAID' | 'INTERNAL_TEST' | undefined;
+  if (b.payment_mode !== undefined && b.payment_mode !== '') {
+    try {
+      paymentMode = parseStrictPaymentMode(b.payment_mode, { allowInternalTest: true });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'INVALID_PAYMENT_MODE' });
+      return;
+    }
+  }
+  const cashConfirmed =
+    b.cash_confirmed === undefined ? undefined : b.cash_confirmed === true || String(b.cash_confirmed) === 'true';
+  const upiVerified =
+    b.upi_verified === undefined ? undefined : b.upi_verified === true || String(b.upi_verified) === 'true';
   const rawCat = typeof b.classification_category === 'string' ? b.classification_category.toUpperCase() : undefined;
   const classificationCategory =
     rawCat && (ALL_UNIVERSAL_CATEGORIES as readonly string[]).includes(rawCat)
@@ -3109,6 +3287,8 @@ app.post('/api/admin/accounting/external-jobs/:id/update', requireAdminAuth, (re
       id,
       adminName,
       paymentMode,
+      cashConfirmed,
+      upiVerified,
       recordedAmountRupees,
       classificationCategory,
       notes: typeof b.notes === 'string' ? b.notes : undefined,
@@ -3337,7 +3517,16 @@ app.post('/api/agent/jobs/report-status', requireAgentAuth, (req, res) => {
 
   const orderPrintStatus = status === 'DISPATCHED' ? 'PRINTING' : status;
 
+  let ignoredTerminal = false;
   const tx = db.transaction(() => {
+    const existingJob = db
+      .prepare('SELECT job_status FROM print_jobs WHERE id = ? AND order_id = ?')
+      .get(jobId, orderId) as { job_status: string } | undefined;
+    if (existingJob && ['COMPLETED', 'CANCELLED'].includes(existingJob.job_status)) {
+      ignoredTerminal = true;
+      return;
+    }
+
     db.prepare(
       `UPDATE print_jobs
        SET job_status = ?, spooler_job_id = ?, spooler_message = ?, updated_at = datetime('now')
@@ -3363,7 +3552,7 @@ app.post('/api/agent/jobs/report-status', requireAgentAuth, (req, res) => {
   });
 
   tx.immediate();
-  res.json({ ok: true });
+  res.json(ignoredTerminal ? { ok: true, ignored_terminal: true } : { ok: true });
 });
 
 // ============================================================================
@@ -3476,6 +3665,12 @@ app.post('/api/agent/direct-jobs/report-status', requireAgentAuth, (req, res) =>
     return;
   }
 
+  // Prevent delayed callbacks from regressing terminal statuses
+  if (['COMPLETED', 'CANCELLED'].includes(row.job_status)) {
+    res.json({ ok: true, ignored_terminal: true });
+    return;
+  }
+
   db.prepare(
     `UPDATE direct_print_jobs
      SET job_status = ?, spooler_job_id = ?, spooler_message = ?, updated_at = datetime('now')
@@ -3497,6 +3692,7 @@ app.post('/api/agent/direct-jobs/report-status', requireAgentAuth, (req, res) =>
   recordDirectJobAccounting(directJobId, {
     verificationLevel: status === 'COMPLETED' || status === 'SPOOLER_SUBMITTED' ? 'SPOOLED' : 'SUBMITTED',
   });
+  syncLibraryPrintLinkStatus('DIRECT_JOB', directJobId, status, false);
 
   res.json({ ok: true });
 });
@@ -3613,6 +3809,12 @@ app.post('/api/agent/pvc-jobs/report-status', requireAgentAuth, (req, res) => {
     return;
   }
 
+  // Prevent delayed callbacks from overwriting cancelled/physically-confirmed terminal states
+  if (row.spooler_status === 'CANCELLED' || row.physical_confirmed) {
+    res.json({ ok: true, ignored_terminal: true });
+    return;
+  }
+
   // IMPORTANT: Spooler status is recorded strictly separately from Admin physical confirmation!
   db.prepare(
     `UPDATE pvc_print_jobs
@@ -3636,6 +3838,8 @@ app.post('/api/agent/pvc-jobs/report-status', requireAgentAuth, (req, res) => {
   recordPvcJobAccounting(pvcJobId, {
     verificationLevel: status === 'SPOOLER_SUBMITTED' || status === 'SPOOLER_DELIVERED' ? 'SPOOLED' : 'SUBMITTED',
   });
+  reconcilePvcSessionGroup(row.session_group_id);
+  syncLibraryPrintLinkStatus('PVC_JOB', pvcJobId, status, false);
 
   res.json({ ok: true });
 });

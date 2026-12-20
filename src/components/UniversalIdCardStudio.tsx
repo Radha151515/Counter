@@ -151,8 +151,9 @@ export const UniversalIdCardStudio: React.FC<UniversalIdCardStudioProps> = ({
   const [traySafetyChecked, setTraySafetyChecked] = useState(trayVerified);
   const [manualFlipConfirmed, setManualFlipConfirmed] = useState(false);
   const [frontDispatchedJobCode, setFrontDispatchedJobCode] = useState('');
+  const [printSessionGroupId, setPrintSessionGroupId] = useState('');
   const [printQuality, setPrintQuality] = useState<'STANDARD' | 'HIGH' | 'BEST_PHOTO'>('HIGH');
-  const [paymentMode, setPaymentMode] = useState<'CASH' | 'UPI_QR' | 'UNPAID'>('CASH');
+  const [paymentMode, setPaymentMode] = useState<'CASH' | 'UPI_QR' | 'UNPAID'>('UNPAID');
 
   // Status / busy states
   const [busyLabel, setBusyLabel] = useState('');
@@ -786,17 +787,23 @@ export const UniversalIdCardStudio: React.FC<UniversalIdCardStudioProps> = ({
       const sideJpg = await renderSideJpgBytes({ side, orientation, fields, media, style, elements });
       const trayPdf = await generateEpsonTrayCardPdfBytes(sideJpg, orientation);
 
+      const activeSessionGroupId =
+        side === 'BACK' && printSessionGroupId
+          ? printSessionGroupId
+          : `idc-sess-${category}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
       const form = new FormData();
       form.append('card_pdf', new Blob([trayPdf as BlobPart], { type: 'application/pdf' }), `idcard_${side.toLowerCase()}.pdf`);
       form.append('side', side);
       form.append('doc_type', `ID_CARD_${category}`);
+      form.append('session_group_id', activeSessionGroupId);
       form.append('printer_name', epsonPrinterName);
       form.append('print_quality', printQuality);
       form.append('payment_mode', paymentMode);
       form.append('tray_safety_confirmed', 'true');
       form.append('two_pass_mode', side === 'BACK' ? 'true' : 'false');
       form.append('manual_flip_confirmed', side === 'BACK' && manualFlipConfirmed ? 'true' : 'false');
-      form.append('idempotency_key', `idc-${category}-${side}-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`);
+      form.append('idempotency_key', `${activeSessionGroupId}-${side}`);
 
       const res = await apiRequest<{ job: { job_code: string; assigned_printer: string } }>(
         '/api/admin/pvc-print/dispatch',
@@ -805,12 +812,15 @@ export const UniversalIdCardStudio: React.FC<UniversalIdCardStudioProps> = ({
       );
 
       if (side === 'FRONT') {
+        setPrintSessionGroupId(activeSessionGroupId);
         setFrontDispatchedJobCode(res.job.job_code);
         setManualFlipConfirmed(false);
         setStatusMsg(
           `Front side queued (${res.job.job_code}) to ${res.job.assigned_printer}. Wait for printing to finish, manually flip the PVC card face-up in the tray, then print Back side.`,
         );
       } else {
+        setPrintSessionGroupId('');
+        setFrontDispatchedJobCode('');
         setStatusMsg(`Back side queued (${res.job.job_code}) to ${res.job.assigned_printer}.`);
       }
       onRefreshDashboard?.();

@@ -282,6 +282,14 @@ export type UniversalPrintCategory =
   | 'OTHER_PHOTO'
   | 'UNKNOWN_PRINT';
 
+export type PaymentVerificationStatus =
+  | 'UNPAID'
+  | 'PENDING_VERIFICATION'
+  | 'CASH_CONFIRMED'
+  | 'UPI_VERIFIED'
+  | 'INTERNAL_TEST'
+  | 'LEGACY_REVIEW';
+
 export interface UniversalSpoolerJob {
   id: number;
   monitor_code: string;
@@ -313,6 +321,11 @@ export interface UniversalSpoolerJob {
   estimated_amount_paise: number;
   recorded_amount_paise: number;
   payment_mode: 'CASH' | 'UPI_QR' | 'UNPAID' | 'INTERNAL_TEST';
+  payment_verification_status?: PaymentVerificationStatus;
+  payment_verified_at?: string | null;
+  payment_verified_by?: string | null;
+  needs_admin_review?: number;
+  review_reason?: string | null;
   capture_source: 'SPOOLER_POLL' | 'WINDOWS_EVENT_LOG' | 'BOTH';
   status_message: string;
   notes: string;
@@ -342,6 +355,14 @@ export interface AccountingEntry {
   rate_paise: number;
   amount_paise: number;
   payment_mode: 'CASH' | 'UPI_QR' | 'UNPAID' | 'INTERNAL_TEST';
+  payment_verification_status?: PaymentVerificationStatus;
+  payment_verified_at?: string | null;
+  payment_verified_by?: string | null;
+  physical_confirmed?: number;
+  physical_confirmed_at?: string | null;
+  physical_confirmed_by?: string | null;
+  needs_admin_review?: number;
+  review_reason?: string | null;
   print_status: string;
   verification_level: 'SUBMITTED' | 'SPOOLED' | 'PRINTER_REPORTED' | 'CONFIRMED_MANUAL';
   hardware_reconciled: number;
@@ -377,9 +398,13 @@ export interface DailyAccountingRow {
   total_pvc_cards: number;
   total_failed_jobs: number;
   total_cancelled_jobs?: number;
+  total_pending_jobs?: number;
+  pending_physical_confirmation_jobs?: number;
   total_revenue_paise: number;
   cash_collection_paise: number;
   upi_collection_paise: number;
+  unpaid_paise?: number;
+  pending_payment_verification_paise?: number;
   brother_pages: number;
   brother_revenue_paise: number;
   epson_jobs: number;
@@ -422,6 +447,8 @@ export interface AccountingOverviewData {
   rates: AccountingRates;
   summary: {
     total_print_jobs: number;
+    successful_print_jobs: number;
+    total_pending_jobs: number;
     total_printed_pages: number;
     total_a4_sheets: number;
     total_photocopy_pages: number;
@@ -430,11 +457,19 @@ export interface AccountingOverviewData {
     total_pvc_cards: number;
     total_photo_4x6_sheets: number;
     total_failed_print_jobs: number;
-    total_cancelled_print_jobs?: number;
+    total_cancelled_print_jobs: number;
+    pending_physical_confirmation_jobs: number;
     total_revenue_paise: number;
     cash_collection_paise: number;
+    verified_cash_collection_paise: number;
     upi_collection_paise: number;
+    verified_upi_collection_paise: number;
     unpaid_paise: number;
+    pending_payment_verification_paise: number;
+    pending_payment_verification_count: number;
+    advance_verified_payment_paise: number;
+    legacy_review_count: number;
+    legacy_review_paise: number;
   };
   by_printer: {
     brother: {
@@ -718,6 +753,8 @@ export interface LibraryPrintLink {
   actual_sheets_used: number;
   service_type: AccountingServiceType;
   accounting_dedupe_key: string;
+  print_status?: string;
+  counted_in_doc_stats?: number;
   created_by_admin: string;
   created_at: string;
 }
@@ -735,6 +772,8 @@ export interface LibraryStorageStats {
   total_documents: number;
   total_versions: number;
   total_library_prints: number;
+  pending_library_prints?: number;
+  failed_library_prints?: number;
   tracked_bytes: number;
   disk_bytes: number;
   category_counts: Record<string, number>;

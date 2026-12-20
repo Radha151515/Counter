@@ -30,6 +30,7 @@ import {
 import {
   computeActualSheets,
   isValidYmd,
+  parseStrictPaymentMode,
   recordDirectJobAccounting,
   recordPvcJobAccounting,
   toIstDateString,
@@ -529,7 +530,19 @@ export function getLibraryStorageStats() {
   const verAgg = db
     .prepare('SELECT COUNT(*) AS cnt, COALESCE(SUM(file_size_bytes), 0) AS bytes FROM important_document_versions')
     .get() as { cnt: number; bytes: number };
-  const printCountRow = db.prepare('SELECT COUNT(*) AS cnt FROM important_document_print_links').get() as { cnt: number };
+  const completedPrintRow = db
+    .prepare("SELECT COUNT(*) AS cnt FROM important_document_print_links WHERE counted_in_doc_stats = 1")
+    .get() as { cnt: number };
+  const pendingPrintRow = db
+    .prepare(
+      "SELECT COUNT(*) AS cnt FROM important_document_print_links WHERE counted_in_doc_stats = 0 AND print_status NOT IN ('FAILED', 'CANCELLED')",
+    )
+    .get() as { cnt: number };
+  const failedPrintRow = db
+    .prepare(
+      "SELECT COUNT(*) AS cnt FROM important_document_print_links WHERE print_status IN ('FAILED', 'CANCELLED')",
+    )
+    .get() as { cnt: number };
   const catRows = db
     .prepare('SELECT category, COUNT(*) AS cnt FROM important_documents GROUP BY category')
     .all() as Array<{ category: string; cnt: number }>;
@@ -541,12 +554,62 @@ export function getLibraryStorageStats() {
   return {
     total_documents: docCountRow.cnt,
     total_versions: verAgg.cnt,
-    total_library_prints: printCountRow.cnt,
+    total_library_prints: completedPrintRow.cnt,
+    pending_library_prints: pendingPrintRow.cnt,
+    failed_library_prints: failedPrintRow.cnt,
     tracked_bytes: verAgg.bytes,
     disk_bytes: diskBytes,
     category_counts: categoryCounts,
     settings,
   };
+}
+
+/**
+ * Updates Important Document Library print history status when a print job updates.
+ * Increments important_documents.total_prints and last_printed_at ONLY ONCE on confirmed completion
+ * (for PVC_JOB, requires physicalConfirmed === true). Never increments on QUEUED, FAILED, or CANCELLED.
+ */
+export function syncLibraryPrintLinkStatus(
+  jobSource: 'DIRECT_JOB' | 'PVC_JOB',
+  jobRefId: number,
+  rawStatus: string,
+  physicalConfirmed = false,
+): void {
+  const link = db
+    .prepare('SELECT * FROM important_document_print_links WHERE job_source = ? AND job_ref_id = ? LIMIT 1')
+    .get(jobSource, jobRefId) as ImportantDocumentPrintLinkRow | undefined;
+  if (!link) return;
+
+  const upper = (rawStatus || 'QUEUED').toUpperCase();
+  const effectiveStatus = jobSource === 'PVC_JOB' && physicalConfirmed ? 'COMPLETED' : upper;
+
+  const shouldCountCompleted =
+    link.counted_in_doc_stats === 0 &&
+    ((jobSource === 'DIRECT_JOB' && effectiveStatus === 'COMPLETED') ||
+      (jobSource === 'PVC_JOB' && effectiveStatus === 'COMPLETED' && physicalConfirmed));
+
+  const tx = db.transaction(() => {
+    if (shouldCountCompleted) {
+      db.prepare(
+        `UPDATE important_document_print_links
+         SET print_status = 'COMPLETED', counted_in_doc_stats = 1
+         WHERE id = ? AND counted_in_doc_stats = 0`,
+      ).run(link.id);
+      db.prepare(
+        `UPDATE important_documents
+         SET total_prints = total_prints + 1, last_printed_at = datetime('now'), updated_at = datetime('now')
+         WHERE id = ?`,
+      ).run(link.document_id);
+    } else if (link.counted_in_doc_stats === 0) {
+      // Never overwrite a previously counted completion back to failed/pending
+      db.prepare(
+        `UPDATE important_document_print_links
+         SET print_status = ?
+         WHERE id = ? AND counted_in_doc_stats = 0`,
+      ).run(effectiveStatus, link.id);
+    }
+  });
+  tx();
 }
 
 /**
@@ -679,7 +742,9 @@ export async function dispatchLibraryDocumentPrint(params: {
   printMode?: 'SIMPLEX' | 'DUPLEX';
   colorMode?: 'MONOCHROME' | 'COLOR';
   serviceType?: AccountingServiceType;
-  paymentMode?: 'CASH' | 'UPI_QR' | 'UNPAID';
+  paymentMode: 'CASH' | 'UPI_QR' | 'UNPAID';
+  cashConfirmed?: boolean;
+  upiVerified?: boolean;
   pvcSide?: 'FRONT' | 'BACK';
   photosPerSheet?: number;
   idempotencyKey?: string;
@@ -726,7 +791,8 @@ export async function dispatchLibraryDocumentPrint(params: {
 
   const settings = getSettings();
   const copies = Math.max(1, Math.min(100, Math.floor(params.copies || 1)));
-  const paymentMode: 'CASH' | 'UPI_QR' | 'UNPAID' = params.paymentMode || 'CASH';
+  // Strict validation: never silently default missing/invalid payment mode to CASH
+  const paymentMode = parseStrictPaymentMode(params.paymentMode) as 'CASH' | 'UPI_QR' | 'UNPAID';
 
   // Route 1: PVC ID Card (CR80 86x54mm) -> Epson L8050 PVC Queue
   if (params.paperSize === 'CR80_86x54mm' || params.serviceType === 'PVC_CARD') {
@@ -745,72 +811,80 @@ export async function dispatchLibraryDocumentPrint(params: {
     const relpath = `${jobCode}_${side.toLowerCase()}.pdf`;
     writePrivateFile(PVC_EPHEMERAL_DIR, relpath, built.pdfBytes);
 
-    const sessionGroupId = `lib-${doc.doc_code}-${Date.now()}`;
-    const info = db
-      .prepare(
-        `INSERT INTO pvc_print_jobs (
-          job_code, idempotency_key, session_group_id, doc_type, side,
-          printer_preset, assigned_printer, card_width_mm, card_height_mm,
-          orientation, print_quality, dpi, scale_percent,
-          ephemeral_pdf_relpath, spooler_status, created_by_admin
-        ) VALUES (?, ?, ?, ?, ?, 'EPSON_L8050_PVC', ?, 86.0, 54.0, 'LANDSCAPE', ?, 300, 100, ?, 'QUEUED', ?)`,
-      )
-      .run(
-        jobCode,
-        idempotencyKey,
-        sessionGroupId,
-        doc.category,
-        side,
-        assignedPrinter,
-        settings.pvc_print_quality || 'HIGH',
-        relpath,
-        params.adminName,
-      );
+    let accountingEntryCode: string | null = null;
+    try {
+      const tx = db.transaction(() => {
+        const sessionGroupId = `lib-${doc.doc_code}-${Date.now()}`;
+        const info = db
+          .prepare(
+            `INSERT INTO pvc_print_jobs (
+              job_code, idempotency_key, session_group_id, doc_type, side,
+              printer_preset, assigned_printer, card_width_mm, card_height_mm,
+              orientation, print_quality, dpi, scale_percent,
+              ephemeral_pdf_relpath, spooler_status, created_by_admin
+            ) VALUES (?, ?, ?, ?, ?, 'EPSON_L8050_PVC', ?, 86.0, 54.0, 'LANDSCAPE', ?, 300, 100, ?, 'QUEUED', ?)`,
+          )
+          .run(
+            jobCode,
+            idempotencyKey,
+            sessionGroupId,
+            doc.category,
+            side,
+            assignedPrinter,
+            settings.pvc_print_quality || 'HIGH',
+            relpath,
+            params.adminName,
+          );
 
-    const pvcJobId = Number(info.lastInsertRowid);
-    const pvcJob = db.prepare('SELECT * FROM pvc_print_jobs WHERE id = ?').get(pvcJobId) as PvcPrintJobRow;
-    const accountingEntry = recordPvcJobAccounting(pvcJob, {
-      paymentMode,
-      verificationLevel: 'SUBMITTED',
-      actorAdmin: params.adminName,
-      documentCode: doc.doc_code,
-      notesOverride: `Doc Library [${doc.doc_code}] ${doc.document_name} (v${version.version_number}, PVC ${side})`,
-    });
+        const pvcJobId = Number(info.lastInsertRowid);
+        const pvcJob = db.prepare('SELECT * FROM pvc_print_jobs WHERE id = ?').get(pvcJobId) as PvcPrintJobRow;
+        const accountingEntry = recordPvcJobAccounting(pvcJob, {
+          paymentMode,
+          cashConfirmed: params.cashConfirmed,
+          upiVerified: params.upiVerified,
+          verificationLevel: 'SUBMITTED',
+          actorAdmin: params.adminName,
+          documentCode: doc.doc_code,
+          notesOverride: `Doc Library [${doc.doc_code}] ${doc.document_name} (v${version.version_number}, PVC ${side})`,
+        });
+        accountingEntryCode = accountingEntry?.entry_code || null;
 
-    db.prepare(
-      `INSERT INTO important_document_print_links (
-        document_id, version_id, job_source, job_ref_id, job_code, printer_name,
-        paper_size, pages_selected, pages_per_copy, copies, actual_sheets_used,
-        service_type, accounting_dedupe_key, created_by_admin
-      ) VALUES (?, ?, 'PVC_JOB', ?, ?, ?, 'CR80 86x54mm', ?, 1, 1, 1, 'PVC_CARD', ?, ?)`,
-    ).run(
-      doc.id,
-      version.id,
-      pvcJobId,
-      jobCode,
-      assignedPrinter,
-      String(selectedPage[0]),
-      `PVC_JOB:${pvcJobId}`,
-      params.adminName,
-    );
+        // Track print link as QUEUED; total_prints increments ONLY upon confirmed physical completion
+        db.prepare(
+          `INSERT INTO important_document_print_links (
+            document_id, version_id, job_source, job_ref_id, job_code, printer_name,
+            paper_size, pages_selected, pages_per_copy, copies, actual_sheets_used,
+            service_type, accounting_dedupe_key, print_status, counted_in_doc_stats, created_by_admin
+          ) VALUES (?, ?, 'PVC_JOB', ?, ?, ?, 'CR80 86x54mm', ?, 1, 1, 1, 'PVC_CARD', ?, 'QUEUED', 0, ?)`,
+        ).run(
+          doc.id,
+          version.id,
+          pvcJobId,
+          jobCode,
+          assignedPrinter,
+          String(selectedPage[0]),
+          `PVC_JOB:${pvcJobId}`,
+          params.adminName,
+        );
 
-    db.prepare(
-      `UPDATE important_documents
-       SET total_prints = total_prints + 1, last_printed_at = datetime('now'), updated_at = datetime('now')
-       WHERE id = ?`,
-    ).run(doc.id);
-
-    logAudit('ADMIN', params.adminName, 'LIBRARY_DOC_PRINTED', null, {
-      document_id: doc.id,
-      doc_code: doc.doc_code,
-      version_number: version.version_number,
-      job_source: 'PVC_JOB',
-      job_code: jobCode,
-      printer_name: assignedPrinter,
-      paper_size: 'CR80 86x54mm',
-      copies: 1,
-      service_type: 'PVC_CARD',
-    });
+        logAudit('ADMIN', params.adminName, 'LIBRARY_DOC_PRINT_QUEUED', null, {
+          document_id: doc.id,
+          doc_code: doc.doc_code,
+          version_number: version.version_number,
+          job_source: 'PVC_JOB',
+          job_code: jobCode,
+          printer_name: assignedPrinter,
+          paper_size: 'CR80 86x54mm',
+          copies: 1,
+          service_type: 'PVC_CARD',
+          payment_mode: paymentMode,
+        });
+      });
+      tx();
+    } catch (err) {
+      deletePrivateFileIfExists(PVC_EPHEMERAL_DIR, relpath);
+      throw err;
+    }
 
     return {
       ok: true,
@@ -820,7 +894,7 @@ export async function dispatchLibraryDocumentPrint(params: {
       pages_per_copy: 1,
       copies: 1,
       actual_sheets_used: 1,
-      accounting_entry_code: accountingEntry?.entry_code || null,
+      accounting_entry_code: accountingEntryCode,
     };
   }
 
@@ -860,89 +934,98 @@ export async function dispatchLibraryDocumentPrint(params: {
   const relpath = `${jobCode}.pdf`;
   writePrivateFile(DIRECT_JOBS_DIR, relpath, built.pdfBytes);
 
-  const info = db
-    .prepare(
-      `INSERT INTO direct_print_jobs (
-        job_code, idempotency_key, job_type, printer_role, assigned_printer,
-        paper_size, orientation, color_mode, print_quality, copies, scale_percent,
-        print_mode, pdf_relpath, job_status, created_by_admin
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 100, ?, ?, 'QUEUED', ?)`,
-    )
-    .run(
-      jobCode,
-      idempotencyKey,
-      jobType,
-      printerRole,
-      assignedPrinter,
-      params.paperSize,
-      orientation,
-      colorMode,
-      printQuality,
-      copies,
-      printMode,
-      relpath,
-      params.adminName,
-    );
-
-  const directJobId = Number(info.lastInsertRowid);
-  const directJob = db.prepare('SELECT * FROM direct_print_jobs WHERE id = ?').get(directJobId) as DirectPrintJobRow;
   const effectiveServiceType: AccountingServiceType =
     params.serviceType || (isPhoto4x6 ? 'PASSPORT_PHOTO' : 'CUSTOMER_DOC_PRINT');
   const actualSheetsUsed = computeActualSheets(built.pageCount, copies, printMode);
+  let accountingEntryCode: string | null = null;
 
-  const accountingEntry = recordDirectJobAccounting(directJob, {
-    pagesPerCopy: built.pageCount,
-    duplexMode: printMode,
-    photosPerSheet: params.photosPerSheet || 9,
-    serviceTypeOverride: effectiveServiceType,
-    documentCode: doc.doc_code,
-    notesOverride: `Doc Library [${doc.doc_code}] ${doc.document_name} (v${version.version_number}, pages: ${pagesSpecLabel})`,
-    paymentMode,
-    verificationLevel: 'SUBMITTED',
-    actorAdmin: params.adminName,
-  });
+  try {
+    const tx = db.transaction(() => {
+      const info = db
+        .prepare(
+          `INSERT INTO direct_print_jobs (
+            job_code, idempotency_key, job_type, printer_role, assigned_printer,
+            paper_size, orientation, color_mode, print_quality, copies, scale_percent,
+            print_mode, pdf_relpath, job_status, created_by_admin
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 100, ?, ?, 'QUEUED', ?)`,
+        )
+        .run(
+          jobCode,
+          idempotencyKey,
+          jobType,
+          printerRole,
+          assignedPrinter,
+          params.paperSize,
+          orientation,
+          colorMode,
+          printQuality,
+          copies,
+          printMode,
+          relpath,
+          params.adminName,
+        );
 
-  db.prepare(
-    `INSERT INTO important_document_print_links (
-      document_id, version_id, job_source, job_ref_id, job_code, printer_name,
-      paper_size, pages_selected, pages_per_copy, copies, actual_sheets_used,
-      service_type, accounting_dedupe_key, created_by_admin
-    ) VALUES (?, ?, 'DIRECT_JOB', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  ).run(
-    doc.id,
-    version.id,
-    directJobId,
-    jobCode,
-    assignedPrinter,
-    params.paperSize,
-    pagesSpecLabel,
-    built.pageCount,
-    copies,
-    actualSheetsUsed,
-    effectiveServiceType,
-    `DIRECT_JOB:${directJobId}`,
-    params.adminName,
-  );
+      const directJobId = Number(info.lastInsertRowid);
+      const directJob = db.prepare('SELECT * FROM direct_print_jobs WHERE id = ?').get(directJobId) as DirectPrintJobRow;
 
-  db.prepare(
-    `UPDATE important_documents
-     SET total_prints = total_prints + 1, last_printed_at = datetime('now'), updated_at = datetime('now')
-     WHERE id = ?`,
-  ).run(doc.id);
+      const accountingEntry = recordDirectJobAccounting(directJob, {
+        pagesPerCopy: built.pageCount,
+        duplexMode: printMode,
+        photosPerSheet: params.photosPerSheet || 9,
+        serviceTypeOverride: effectiveServiceType,
+        documentCode: doc.doc_code,
+        notesOverride: `Doc Library [${doc.doc_code}] ${doc.document_name} (v${version.version_number}, pages: ${pagesSpecLabel})`,
+        paymentMode,
+        cashConfirmed: params.cashConfirmed,
+        upiVerified: params.upiVerified,
+        verificationLevel: 'SUBMITTED',
+        actorAdmin: params.adminName,
+      });
+      accountingEntryCode = accountingEntry?.entry_code || null;
 
-  logAudit('ADMIN', params.adminName, 'LIBRARY_DOC_PRINTED', null, {
-    document_id: doc.id,
-    doc_code: doc.doc_code,
-    version_number: version.version_number,
-    job_source: 'DIRECT_JOB',
-    job_code: jobCode,
-    printer_name: assignedPrinter,
-    paper_size: params.paperSize,
-    pages_per_copy: built.pageCount,
-    copies,
-    actual_sheets_used: actualSheetsUsed,
-    service_type: effectiveServiceType,
-  });
+      // Track print link as QUEUED; total_prints increments ONLY upon confirmed COMPLETED status
+      db.prepare(
+        `INSERT INTO important_document_print_links (
+          document_id, version_id, job_source, job_ref_id, job_code, printer_name,
+          paper_size, pages_selected, pages_per_copy, copies, actual_sheets_used,
+          service_type, accounting_dedupe_key, print_status, counted_in_doc_stats, created_by_admin
+        ) VALUES (?, ?, 'DIRECT_JOB', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'QUEUED', 0, ?)`,
+      ).run(
+        doc.id,
+        version.id,
+        directJobId,
+        jobCode,
+        assignedPrinter,
+        params.paperSize,
+        pagesSpecLabel,
+        built.pageCount,
+        copies,
+        actualSheetsUsed,
+        effectiveServiceType,
+        `DIRECT_JOB:${directJobId}`,
+        params.adminName,
+      );
+
+      logAudit('ADMIN', params.adminName, 'LIBRARY_DOC_PRINT_QUEUED', null, {
+        document_id: doc.id,
+        doc_code: doc.doc_code,
+        version_number: version.version_number,
+        job_source: 'DIRECT_JOB',
+        job_code: jobCode,
+        printer_name: assignedPrinter,
+        paper_size: params.paperSize,
+        pages_per_copy: built.pageCount,
+        copies,
+        actual_sheets_used: actualSheetsUsed,
+        service_type: effectiveServiceType,
+        payment_mode: paymentMode,
+      });
+    });
+    tx();
+  } catch (err) {
+    deletePrivateFileIfExists(DIRECT_JOBS_DIR, relpath);
+    throw err;
+  }
 
   return {
     ok: true,
@@ -952,7 +1035,7 @@ export async function dispatchLibraryDocumentPrint(params: {
     pages_per_copy: built.pageCount,
     copies,
     actual_sheets_used: actualSheetsUsed,
-    accounting_entry_code: accountingEntry?.entry_code || null,
+    accounting_entry_code: accountingEntryCode,
   };
 }
 

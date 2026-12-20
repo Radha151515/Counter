@@ -972,6 +972,7 @@ export const PassportPhotoMaker: React.FC<PassportPhotoMakerProps> = ({
       form.append('paper_size', paperPreset === 'PHOTO_4X6' ? '4x6 in (100x150mm)' : PAPER_SIZE_PRESETS[paperPreset].label);
       form.append('orientation', orientation);
       form.append('copies', '1');
+      form.append('payment_mode', 'UNPAID');
       form.append('title', `Passport ${exportBundle.copyCount}-Copy Sheet (${PAPER_SIZE_PRESETS[paperPreset].label})`);
 
       const res = await apiRequest<{ message: string }>(
