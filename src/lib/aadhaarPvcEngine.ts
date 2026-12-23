@@ -1337,6 +1337,7 @@ export async function generateHighQualityPvcJpgs(
     safetyMarginMm?: number;
     printerPreset?: PvcPrinterPresetId;
     jpegQuality?: number; // clamped to 0.95..1.00
+    targetDpi?: 300 | 600;
   } = {},
 ): Promise<PvcExportBundle> {
   const docSlug = PVC_DOCUMENT_LABELS[options.docType || 'AADHAAR'].slug;
@@ -1348,9 +1349,18 @@ export async function generateHighQualityPvcJpgs(
   const cardWidthMm = isEpsonL8050 ? EPSON_L8050_PRESET.widthMm : PVC_WIDTH_MM;
   const cardHeightMm = isEpsonL8050 ? EPSON_L8050_PRESET.heightMm : PVC_HEIGHT_MM;
   const targetRatio = cardWidthMm / cardHeightMm;
+  const requestedDpi = options.targetDpi || 600;
 
-  let cardW = isEpsonL8050 ? EPSON_L8050_PRESET.outputWidthPx : TARGET_600_DPI_CARD_W;
-  let cardH = isEpsonL8050 ? EPSON_L8050_PRESET.outputHeightPx : TARGET_600_DPI_CARD_H;
+  let cardW = isEpsonL8050
+    ? EPSON_L8050_PRESET.outputWidthPx
+    : requestedDpi === 300
+      ? MIN_300_DPI_CARD_W
+      : TARGET_600_DPI_CARD_W;
+  let cardH = isEpsonL8050
+    ? EPSON_L8050_PRESET.outputHeightPx
+    : requestedDpi === 300
+      ? Math.round((PVC_HEIGHT_MM / 25.4) * 300)
+      : TARGET_600_DPI_CARD_H;
 
   let frontCard: HTMLCanvasElement;
   let backCard: HTMLCanvasElement | null = null;

@@ -1,8 +1,11 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   Copy,
+  Crop,
   Download,
+  Eye,
   FileText,
   IdCard,
   Loader2,
@@ -10,6 +13,7 @@ import {
   QrCode,
   Receipt,
   RefreshCw,
+  RotateCcw,
   Trash2,
   Upload,
   Wallet,
@@ -17,21 +21,42 @@ import {
 import type { ActiveCustomerOrderSession, PublicSettings } from '../types';
 import { apiRequest, formatRupees, formatStatusLabel, getStatusColorClass } from '../lib/api';
 import { ReceiptModal } from '../components/ReceiptModal';
+import { DocumentCropEditorModal, EditedSideResult } from '../components/DocumentCropEditorModal';
+import type { DocumentEditSnapshot, DocumentPresetType } from '../lib/documentCropEngine';
 
 interface RegularDocDraft {
   id: string;
-  file: File;
+  file: File; // original untouched file
+  editedFile: File | null;
   docCategory: 'GENERAL' | 'PAN' | 'CERTIFICATE' | 'MARKSHEET';
   previewUrl: string | null;
+  editedPreviewUrl: string | null;
+  editSummary: string | null;
+  editSnapshot: DocumentEditSnapshot | null;
+  isLowRes: boolean;
 }
 
 interface AadhaarPairDraft {
   id: string;
-  frontFile: File | null;
-  backFile: File | null;
+  frontFile: File | null; // original untouched front file
+  backFile: File | null; // original untouched back file
+  editedFrontFile: File | null;
+  editedBackFile: File | null;
   frontPreview: string | null;
   backPreview: string | null;
+  editedFrontPreview: string | null;
+  editedBackPreview: string | null;
+  frontSummary: string | null;
+  backSummary: string | null;
+  frontSnapshot: DocumentEditSnapshot | null;
+  backSnapshot: DocumentEditSnapshot | null;
+  sameCropForBoth: boolean;
+  isLowRes: boolean;
 }
+
+type EditorTarget =
+  | { kind: 'REGULAR'; id: string }
+  | { kind: 'AADHAAR_PAIR'; id: string };
 
 interface CustomerCounterPageProps {
   activeSession: ActiveCustomerOrderSession | null;
@@ -59,6 +84,8 @@ export const CustomerCounterPage: React.FC<CustomerCounterPageProps> = ({
   const [utrRef, setUtrRef] = useState('');
   const [copiedUpi, setCopiedUpi] = useState(false);
   const [showReceipt, setShowReceipt] = useState(false);
+  const [editorTarget, setEditorTarget] = useState<EditorTarget | null>(null);
+  const [confirmPreviewOpen, setConfirmPreviewOpen] = useState(false);
 
   useEffect(() => {
     apiRequest<PublicSettings>('/api/counter/settings')
@@ -100,10 +127,13 @@ export const CustomerCounterPage: React.FC<CustomerCounterPageProps> = ({
     return () => {
       regularDocs.forEach((d) => {
         if (d.previewUrl) URL.revokeObjectURL(d.previewUrl);
+        if (d.editedPreviewUrl) URL.revokeObjectURL(d.editedPreviewUrl);
       });
       aadhaarPairs.forEach((p) => {
         if (p.frontPreview) URL.revokeObjectURL(p.frontPreview);
         if (p.backPreview) URL.revokeObjectURL(p.backPreview);
+        if (p.editedFrontPreview) URL.revokeObjectURL(p.editedFrontPreview);
+        if (p.editedBackPreview) URL.revokeObjectURL(p.editedBackPreview);
       });
     };
   }, []);
@@ -111,10 +141,15 @@ export const CustomerCounterPage: React.FC<CustomerCounterPageProps> = ({
   const handleAddFiles = (fileList: FileList | null) => {
     if (!fileList) return;
     setErrorMsg('');
+    const allowedExt = /\.(pdf|jpe?g|png)$/i;
     const maxBytes = (settings?.max_file_size_mb ?? 5) * 1024 * 1024;
     const added: RegularDocDraft[] = [];
 
     for (const file of Array.from(fileList)) {
+      if (!allowedExt.test(file.name) && !['application/pdf', 'image/jpeg', 'image/png'].includes(file.type)) {
+        setErrorMsg(`"${file.name}" is not supported. Please upload JPG, PNG, or PDF.`);
+        continue;
+      }
       if (file.size > maxBytes) {
         setErrorMsg(`"${file.name}" exceeds the ${settings?.max_file_size_mb ?? 5} MB limit.`);
         continue;
@@ -123,8 +158,13 @@ export const CustomerCounterPage: React.FC<CustomerCounterPageProps> = ({
       added.push({
         id: crypto.randomUUID(),
         file,
+        editedFile: null,
         docCategory: 'GENERAL',
         previewUrl: isImg ? URL.createObjectURL(file) : null,
+        editedPreviewUrl: null,
+        editSummary: null,
+        editSnapshot: null,
+        isLowRes: false,
       });
     }
     setRegularDocs((prev) => [...prev, ...added]);
@@ -134,27 +174,108 @@ export const CustomerCounterPage: React.FC<CustomerCounterPageProps> = ({
     setRegularDocs((prev) => {
       const target = prev.find((d) => d.id === id);
       if (target?.previewUrl) URL.revokeObjectURL(target.previewUrl);
+      if (target?.editedPreviewUrl) URL.revokeObjectURL(target.editedPreviewUrl);
       return prev.filter((d) => d.id !== id);
     });
+  };
+
+  const handleResetRegularDocEdit = (id: string) => {
+    setRegularDocs((prev) =>
+      prev.map((d) => {
+        if (d.id !== id) return d;
+        if (d.editedPreviewUrl) URL.revokeObjectURL(d.editedPreviewUrl);
+        return {
+          ...d,
+          editedFile: null,
+          editedPreviewUrl: null,
+          editSummary: null,
+          editSnapshot: null,
+          isLowRes: false,
+        };
+      }),
+    );
   };
 
   const handleAddAadhaarPair = () => {
     setAadhaarPairs((prev) => [
       ...prev,
-      { id: crypto.randomUUID(), frontFile: null, backFile: null, frontPreview: null, backPreview: null },
+      {
+        id: crypto.randomUUID(),
+        frontFile: null,
+        backFile: null,
+        editedFrontFile: null,
+        editedBackFile: null,
+        frontPreview: null,
+        backPreview: null,
+        editedFrontPreview: null,
+        editedBackPreview: null,
+        frontSummary: null,
+        backSummary: null,
+        frontSnapshot: null,
+        backSnapshot: null,
+        sameCropForBoth: true,
+        isLowRes: false,
+      },
     ]);
   };
 
   const handleUpdateAadhaarSide = (id: string, side: 'front' | 'back', file: File | null) => {
+    if (file) {
+      const maxBytes = (settings?.max_file_size_mb ?? 5) * 1024 * 1024;
+      if (file.size > maxBytes) {
+        setErrorMsg(`"${file.name}" exceeds the ${settings?.max_file_size_mb ?? 5} MB limit.`);
+        return;
+      }
+    }
     setAadhaarPairs((prev) =>
       prev.map((pair) => {
         if (pair.id !== id) return pair;
         if (side === 'front') {
           if (pair.frontPreview) URL.revokeObjectURL(pair.frontPreview);
-          return { ...pair, frontFile: file, frontPreview: file ? URL.createObjectURL(file) : null };
+          if (pair.editedFrontPreview) URL.revokeObjectURL(pair.editedFrontPreview);
+          return {
+            ...pair,
+            frontFile: file,
+            frontPreview: file ? URL.createObjectURL(file) : null,
+            editedFrontFile: null,
+            editedFrontPreview: null,
+            frontSummary: null,
+            frontSnapshot: null,
+          };
         }
         if (pair.backPreview) URL.revokeObjectURL(pair.backPreview);
-        return { ...pair, backFile: file, backPreview: file ? URL.createObjectURL(file) : null };
+        if (pair.editedBackPreview) URL.revokeObjectURL(pair.editedBackPreview);
+        return {
+          ...pair,
+          backFile: file,
+          backPreview: file ? URL.createObjectURL(file) : null,
+          editedBackFile: null,
+          editedBackPreview: null,
+          backSummary: null,
+          backSnapshot: null,
+        };
+      }),
+    );
+  };
+
+  const handleResetAadhaarPairEdit = (id: string) => {
+    setAadhaarPairs((prev) =>
+      prev.map((pair) => {
+        if (pair.id !== id) return pair;
+        if (pair.editedFrontPreview) URL.revokeObjectURL(pair.editedFrontPreview);
+        if (pair.editedBackPreview) URL.revokeObjectURL(pair.editedBackPreview);
+        return {
+          ...pair,
+          editedFrontFile: null,
+          editedBackFile: null,
+          editedFrontPreview: null,
+          editedBackPreview: null,
+          frontSummary: null,
+          backSummary: null,
+          frontSnapshot: null,
+          backSnapshot: null,
+          isLowRes: false,
+        };
       }),
     );
   };
@@ -164,27 +285,85 @@ export const CustomerCounterPage: React.FC<CustomerCounterPageProps> = ({
       const target = prev.find((p) => p.id === id);
       if (target?.frontPreview) URL.revokeObjectURL(target.frontPreview);
       if (target?.backPreview) URL.revokeObjectURL(target.backPreview);
+      if (target?.editedFrontPreview) URL.revokeObjectURL(target.editedFrontPreview);
+      if (target?.editedBackPreview) URL.revokeObjectURL(target.editedBackPreview);
       return prev.filter((p) => p.id !== id);
     });
   };
 
-  const handleCreateOrder = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleEditorConfirm = (result: {
+    front: EditedSideResult;
+    back?: EditedSideResult | null;
+    sameCropApplied: boolean;
+    preset: DocumentPresetType;
+  }) => {
+    if (!editorTarget) return;
+    if (editorTarget.kind === 'REGULAR') {
+      setRegularDocs((prev) =>
+        prev.map((doc) => {
+          if (doc.id !== editorTarget.id) return doc;
+          if (doc.editedPreviewUrl) URL.revokeObjectURL(doc.editedPreviewUrl);
+          return {
+            ...doc,
+            editedFile: result.front.file,
+            editedPreviewUrl: result.front.previewUrl,
+            editSummary: result.front.summary,
+            editSnapshot: result.front.snapshot,
+            isLowRes: result.front.isLowRes,
+          };
+        }),
+      );
+    } else {
+      setAadhaarPairs((prev) =>
+        prev.map((pair) => {
+          if (pair.id !== editorTarget.id) return pair;
+          if (pair.editedFrontPreview) URL.revokeObjectURL(pair.editedFrontPreview);
+          if (pair.editedBackPreview) URL.revokeObjectURL(pair.editedBackPreview);
+          return {
+            ...pair,
+            editedFrontFile: result.front.file,
+            editedFrontPreview: result.front.previewUrl,
+            frontSummary: result.front.summary,
+            frontSnapshot: result.front.snapshot,
+            editedBackFile: result.back?.file || pair.editedBackFile,
+            editedBackPreview: result.back?.previewUrl || pair.editedBackPreview,
+            backSummary: result.back?.summary || pair.backSummary,
+            backSnapshot: result.back?.snapshot || pair.backSnapshot,
+            sameCropForBoth: result.sameCropApplied,
+            isLowRes: Boolean(result.front.isLowRes || result.back?.isLowRes),
+          };
+        }),
+      );
+    }
+    setEditorTarget(null);
+    setInfoMsg('Document crop & alignment saved! Review Final Print Preview before submitting.');
+  };
+
+  const validateDraftBeforePreview = (): boolean => {
     setErrorMsg('');
     setInfoMsg('');
-
     if (regularDocs.length === 0 && aadhaarPairs.length === 0) {
       setErrorMsg('कृपया कम से कम एक दस्तावेज़ अपलोड करें / Please upload at least one document.');
-      return;
+      return false;
     }
-
     for (const pair of aadhaarPairs) {
       if (!pair.frontFile || !pair.backFile) {
         setErrorMsg('आधार कार्ड के लिए Front और Back दोनों फ़ोटो चुनें / Please attach both Front & Back images for Aadhaar.');
-        return;
+        return false;
       }
     }
+    return true;
+  };
 
+  const handleOpenFinalPreview = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!validateDraftBeforePreview()) return;
+    setConfirmPreviewOpen(true);
+  };
+
+  const handleSubmitOrderConfirmed = async () => {
+    if (!validateDraftBeforePreview()) return;
+    setConfirmPreviewOpen(false);
     setSubmitting(true);
     setUploadProgressText('Generating print-ready A4 PDF & counting actual sheets...');
 
@@ -199,8 +378,8 @@ export const CustomerCounterPage: React.FC<CustomerCounterPageProps> = ({
       aadhaarPairs.forEach((pair, idx) => {
         const fKey = `aadhaar_f_${idx}`;
         const bKey = `aadhaar_b_${idx}`;
-        form.append(fKey, pair.frontFile!);
-        form.append(bKey, pair.backFile!);
+        form.append(fKey, pair.editedFrontFile ?? pair.frontFile!);
+        form.append(bKey, pair.editedBackFile ?? pair.backFile!);
         manifest.push({
           kind: 'AADHAAR_PAIR',
           docCategory: 'AADHAAR_PAIR',
@@ -212,7 +391,7 @@ export const CustomerCounterPage: React.FC<CustomerCounterPageProps> = ({
 
       regularDocs.forEach((doc, idx) => {
         const key = `doc_${idx}`;
-        form.append(key, doc.file);
+        form.append(key, doc.editedFile ?? doc.file);
         manifest.push({
           kind: 'SINGLE',
           docCategory: doc.docCategory,
@@ -364,7 +543,7 @@ export const CustomerCounterPage: React.FC<CustomerCounterPageProps> = ({
 
       {/* STEP 1: DOCUMENT UPLOAD FORM */}
       {!order && (
-        <form onSubmit={handleCreateOrder} className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+        <form onSubmit={handleOpenFinalPreview} className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
           {/* Left 7 cols: Files & Aadhaar Upload */}
           <div className="lg:col-span-7 space-y-6">
             <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-5">
@@ -399,59 +578,92 @@ export const CustomerCounterPage: React.FC<CustomerCounterPageProps> = ({
 
               {regularDocs.length > 0 && (
                 <div className="divide-y divide-slate-200 border border-slate-200 rounded-lg overflow-hidden">
-                  {regularDocs.map((doc) => (
-                    <div key={doc.id} className="flex items-center justify-between gap-3 px-3.5 py-2.5 bg-white">
-                      <div className="flex items-center gap-3 min-w-0">
-                        {doc.previewUrl ? (
-                          <img
-                            src={doc.previewUrl}
-                            alt={doc.file.name}
-                            className="w-10 h-10 object-cover rounded border border-slate-200 shrink-0"
-                          />
-                        ) : (
-                          <div className="w-10 h-10 rounded bg-slate-100 flex items-center justify-center shrink-0">
-                            <FileText className="w-5 h-5 text-royalblue" />
+                  {regularDocs.map((doc) => {
+                    const activePreview = doc.editedPreviewUrl || doc.previewUrl;
+                    return (
+                      <div key={doc.id} className="px-3.5 py-3 bg-white space-y-2">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex items-center gap-3 min-w-0">
+                            {activePreview ? (
+                              <img
+                                src={activePreview}
+                                alt={doc.file.name}
+                                className="w-12 h-12 object-contain rounded border border-slate-200 bg-slate-50 shrink-0"
+                              />
+                            ) : (
+                              <div className="w-12 h-12 rounded bg-slate-100 flex items-center justify-center shrink-0">
+                                <FileText className="w-5 h-5 text-royalblue" />
+                              </div>
+                            )}
+                            <div className="min-w-0">
+                              <p className="text-sm font-medium text-slate-900 truncate">{doc.file.name}</p>
+                              <p className="text-xs text-slate-500 font-mono tabular-nums">
+                                {((doc.editedFile ?? doc.file).size / 1024).toFixed(0)} KB
+                                {doc.editSummary ? ` · ${doc.editSummary}` : ' · Original'}
+                              </p>
+                              {doc.isLowRes && (
+                                <p className="text-[11px] font-semibold text-amber-700 inline-flex items-center gap-1 mt-0.5">
+                                  <AlertTriangle className="w-3 h-3" /> Low resolution detected
+                                </p>
+                              )}
+                            </div>
                           </div>
-                        )}
-                        <div className="min-w-0">
-                          <p className="text-sm font-medium text-slate-900 truncate">{doc.file.name}</p>
-                          <p className="text-xs text-slate-500 font-mono tabular-nums">
-                            {(doc.file.size / 1024).toFixed(0)} KB
-                          </p>
+
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => setEditorTarget({ kind: 'REGULAR', id: doc.id })}
+                              className="inline-flex items-center gap-1 text-xs font-bold text-white bg-royalblue hover:bg-royalblue-dark px-2.5 py-1.5 rounded-md cursor-pointer"
+                            >
+                              <Crop className="w-3.5 h-3.5" />
+                              Crop &amp; Adjust
+                            </button>
+
+                            {doc.editedFile && (
+                              <button
+                                type="button"
+                                onClick={() => handleResetRegularDocEdit(doc.id)}
+                                className="inline-flex items-center gap-1 text-xs font-semibold text-slate-700 border border-slate-300 hover:bg-slate-50 px-2 py-1.5 rounded-md cursor-pointer"
+                                title="Revert to original file"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                Reset
+                              </button>
+                            )}
+
+                            <select
+                              aria-label="Document category"
+                              value={doc.docCategory}
+                              onChange={(e) =>
+                                setRegularDocs((prev) =>
+                                  prev.map((d) =>
+                                    d.id === doc.id
+                                      ? { ...d, docCategory: e.target.value as RegularDocDraft['docCategory'] }
+                                      : d,
+                                  ),
+                                )
+                              }
+                              className="text-xs border border-slate-200 rounded-md px-2 py-1.5 bg-white text-slate-700"
+                            >
+                              <option value="GENERAL">General Document (A4)</option>
+                              <option value="CERTIFICATE">Govt Application / Certificate</option>
+                              <option value="PAN">PAN Card (A4 Copy)</option>
+                              <option value="MARKSHEET">Marksheet / Result</option>
+                            </select>
+
+                            <button
+                              type="button"
+                              onClick={() => handleRemoveRegularDoc(doc.id)}
+                              className="p-1.5 text-slate-500 hover:text-red-600 rounded-md transition-colors cursor-pointer"
+                              aria-label={`Remove ${doc.file.name}`}
+                            >
+                              <Trash2 className="w-4 h-4" />
+                            </button>
+                          </div>
                         </div>
                       </div>
-
-                      <div className="flex items-center gap-2 shrink-0">
-                        <select
-                          aria-label="Document category"
-                          value={doc.docCategory}
-                          onChange={(e) =>
-                            setRegularDocs((prev) =>
-                              prev.map((d) =>
-                                d.id === doc.id
-                                  ? { ...d, docCategory: e.target.value as RegularDocDraft['docCategory'] }
-                                  : d,
-                              ),
-                            )
-                          }
-                          className="text-xs border border-slate-200 rounded-md px-2 py-1.5 bg-white text-slate-700"
-                        >
-                          <option value="GENERAL">General Document (A4)</option>
-                          <option value="CERTIFICATE">Govt Application / Certificate</option>
-                          <option value="PAN">PAN Card (A4 Copy)</option>
-                          <option value="MARKSHEET">Marksheet / Result</option>
-                        </select>
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveRegularDoc(doc.id)}
-                          className="p-1.5 text-slate-500 hover:text-red-600 rounded-md transition-colors cursor-pointer"
-                          aria-label={`Remove ${doc.file.name}`}
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>
@@ -486,29 +698,48 @@ export const CustomerCounterPage: React.FC<CustomerCounterPageProps> = ({
                 <div className="space-y-4">
                   {aadhaarPairs.map((pair, idx) => (
                     <div key={pair.id} className="border border-slate-200 rounded-lg p-4 space-y-3 bg-slate-50/50">
-                      <div className="flex items-center justify-between">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-xs font-bold text-royalblue">
                           Aadhaar Card Pair #{idx + 1} · Counts as 1 A4 Sheet
                         </span>
-                        <button
-                          type="button"
-                          onClick={() => handleRemoveAadhaarPair(pair.id)}
-                          className="text-xs font-medium text-red-600 hover:underline cursor-pointer"
-                        >
-                          Remove
-                        </button>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-royalblue bg-blue-50 border border-royalblue/25 rounded px-2 py-1 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={pair.sameCropForBoth}
+                              onChange={(e) =>
+                                setAadhaarPairs((prev) =>
+                                  prev.map((p) =>
+                                    p.id === pair.id ? { ...p, sameCropForBoth: e.target.checked } : p,
+                                  ),
+                                )
+                              }
+                            />
+                            Apply Same Crop to Both Sides
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveAadhaarPair(pair.id)}
+                            className="text-xs font-medium text-red-600 hover:underline cursor-pointer"
+                          >
+                            Remove
+                          </button>
+                        </div>
                       </div>
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <label className="block bg-white border border-slate-200 rounded-lg p-3 cursor-pointer hover:border-royalblue transition-colors">
-                          <span className="block text-xs font-semibold text-slate-700 mb-1.5">
-                            Aadhaar Front (JPG / PNG)
+                          <span className="flex items-center justify-between text-xs font-semibold text-slate-700 mb-1.5">
+                            <span>Aadhaar Front (JPG / PNG)</span>
+                            {pair.editedFrontFile && (
+                              <span className="text-[10px] font-bold text-emerald-700">Cropped</span>
+                            )}
                           </span>
-                          {pair.frontPreview && (
+                          {(pair.editedFrontPreview || pair.frontPreview) && (
                             <img
-                              src={pair.frontPreview}
+                              src={pair.editedFrontPreview || pair.frontPreview || ''}
                               alt="Aadhaar Front preview"
-                              className="w-full h-24 object-contain bg-slate-50 rounded mb-2"
+                              className="w-full h-28 object-contain bg-slate-50 rounded mb-2 border border-slate-100"
                             />
                           )}
                           <input
@@ -520,14 +751,17 @@ export const CustomerCounterPage: React.FC<CustomerCounterPageProps> = ({
                         </label>
 
                         <label className="block bg-white border border-slate-200 rounded-lg p-3 cursor-pointer hover:border-royalblue transition-colors">
-                          <span className="block text-xs font-semibold text-slate-700 mb-1.5">
-                            Aadhaar Back (JPG / PNG)
+                          <span className="flex items-center justify-between text-xs font-semibold text-slate-700 mb-1.5">
+                            <span>Aadhaar Back (JPG / PNG)</span>
+                            {pair.editedBackFile && (
+                              <span className="text-[10px] font-bold text-emerald-700">Cropped</span>
+                            )}
                           </span>
-                          {pair.backPreview && (
+                          {(pair.editedBackPreview || pair.backPreview) && (
                             <img
-                              src={pair.backPreview}
+                              src={pair.editedBackPreview || pair.backPreview || ''}
                               alt="Aadhaar Back preview"
-                              className="w-full h-24 object-contain bg-slate-50 rounded mb-2"
+                              className="w-full h-28 object-contain bg-slate-50 rounded mb-2 border border-slate-100"
                             />
                           )}
                           <input
@@ -538,6 +772,43 @@ export const CustomerCounterPage: React.FC<CustomerCounterPageProps> = ({
                           />
                         </label>
                       </div>
+
+                      {pair.frontFile && pair.backFile && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                          <div className="text-[11px] text-slate-600">
+                            {pair.frontSummary || pair.backSummary ? (
+                              <span className="text-emerald-800 font-medium">
+                                Front: {pair.frontSummary || 'Original'} · Back: {pair.backSummary || 'Original'}
+                              </span>
+                            ) : (
+                              <span>Original untouched images ready — click Crop &amp; Adjust to align before print.</span>
+                            )}
+                            {pair.isLowRes && (
+                              <span className="ml-2 text-amber-700 font-semibold">⚠ Low resolution</span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2">
+                            {(pair.editedFrontFile || pair.editedBackFile) && (
+                              <button
+                                type="button"
+                                onClick={() => handleResetAadhaarPairEdit(pair.id)}
+                                className="inline-flex items-center gap-1 text-xs font-semibold text-slate-700 border border-slate-300 bg-white hover:bg-slate-50 px-2.5 py-1.5 rounded-md cursor-pointer"
+                              >
+                                <RotateCcw className="w-3 h-3" />
+                                Reset Crop
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setEditorTarget({ kind: 'AADHAAR_PAIR', id: pair.id })}
+                              className="inline-flex items-center gap-1.5 text-xs font-bold text-white bg-royalblue hover:bg-royalblue-dark px-3 py-1.5 rounded-md cursor-pointer"
+                            >
+                              <Crop className="w-3.5 h-3.5" />
+                              Crop &amp; Adjust (Front + Back)
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   ))}
                 </div>
@@ -635,7 +906,10 @@ export const CustomerCounterPage: React.FC<CustomerCounterPageProps> = ({
                   <span>{uploadProgressText || 'Processing...'}</span>
                 </>
               ) : (
-                <span>पेज गिनें और बिल देखें / Calculate Bill &amp; Continue</span>
+                <>
+                  <Eye className="w-4 h-4" />
+                  <span>अंतिम प्रीव्यू देखें और बिल बनाएं / Final Preview &amp; Calculate Bill</span>
+                </>
               )}
             </button>
           </div>
@@ -960,6 +1234,150 @@ export const CustomerCounterPage: React.FC<CustomerCounterPageProps> = ({
 
       {showReceipt && order && (
         <ReceiptModal order={order} items={items} onClose={() => setShowReceipt(false)} />
+      )}
+
+      {/* Non-destructive Document Crop & Angle Editor Modal */}
+      {editorTarget && (() => {
+        if (editorTarget.kind === 'REGULAR') {
+          const doc = regularDocs.find((d) => d.id === editorTarget.id);
+          if (!doc) return null;
+          const preset: DocumentPresetType = doc.docCategory === 'PAN' ? 'PAN' : 'A4_DOC';
+          return (
+            <DocumentCropEditorModal
+              mode="SINGLE"
+              title={`Crop & Adjust — ${doc.file.name}`}
+              initialPreset={preset}
+              frontFile={doc.file}
+              initialFrontSnapshot={doc.editSnapshot}
+              onCancel={() => setEditorTarget(null)}
+              onConfirm={handleEditorConfirm}
+            />
+          );
+        }
+        const pair = aadhaarPairs.find((p) => p.id === editorTarget.id);
+        if (!pair || !pair.frontFile || !pair.backFile) return null;
+        return (
+          <DocumentCropEditorModal
+            mode="PAIR"
+            title="Aadhaar Front + Back — Crop & Angle Editor"
+            initialPreset="AADHAAR"
+            frontFile={pair.frontFile}
+            backFile={pair.backFile}
+            initialFrontSnapshot={pair.frontSnapshot}
+            initialBackSnapshot={pair.backSnapshot}
+            initialSameCrop={pair.sameCropForBoth}
+            onCancel={() => setEditorTarget(null)}
+            onConfirm={handleEditorConfirm}
+          />
+        );
+      })()}
+
+      {/* FINAL PRINT PREVIEW – CONFIRM PRINT Modal before order submission */}
+      {confirmPreviewOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/75 flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="FINAL PRINT PREVIEW – CONFIRM PRINT"
+        >
+          <div className="bg-white rounded-2xl max-w-3xl w-full max-h-[90vh] flex flex-col overflow-hidden border border-slate-200 shadow-2xl">
+            <div className="bg-royalblue text-white px-5 py-3.5 flex items-center justify-between">
+              <div>
+                <h3 className="text-base font-extrabold tracking-wide">
+                  FINAL PRINT PREVIEW – CONFIRM PRINT
+                </h3>
+                <p className="text-xs text-blue-100">
+                  अंतिम जांच लें · क्रॉप, एंगल और प्रतियों ({copies}) की पुष्टि करने के बाद ही ऑर्डर सबमिट होगा
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setConfirmPreviewOpen(false)}
+                className="text-xs font-semibold bg-white/15 hover:bg-white/25 px-3 py-1.5 rounded-lg cursor-pointer"
+              >
+                Back to Edit
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4">
+              {aadhaarPairs.map((pair, idx) => (
+                <div key={pair.id} className="border border-slate-200 rounded-xl p-3.5 bg-slate-50 space-y-2">
+                  <p className="text-xs font-bold text-royalblue">
+                    Aadhaar Pair #{idx + 1} (Front + Back → 1 A4 Sheet)
+                    {pair.sameCropForBoth ? ' · Same Crop Enabled' : ''}
+                  </p>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div className="bg-white border border-slate-200 rounded p-2">
+                      <p className="text-[11px] font-semibold text-royalblue mb-1">Front</p>
+                      {(pair.editedFrontPreview || pair.frontPreview) && (
+                        <img
+                          src={pair.editedFrontPreview || pair.frontPreview || ''}
+                          alt="Final Aadhaar front"
+                          className="w-full h-36 object-contain"
+                        />
+                      )}
+                    </div>
+                    <div className="bg-white border border-slate-200 rounded p-2">
+                      <p className="text-[11px] font-semibold text-saffron mb-1">Back</p>
+                      {(pair.editedBackPreview || pair.backPreview) && (
+                        <img
+                          src={pair.editedBackPreview || pair.backPreview || ''}
+                          alt="Final Aadhaar back"
+                          className="w-full h-36 object-contain"
+                        />
+                      )}
+                    </div>
+                  </div>
+                </div>
+              ))}
+
+              {regularDocs.map((doc) => (
+                <div key={doc.id} className="border border-slate-200 rounded-xl p-3.5 bg-slate-50 flex items-center gap-4">
+                  {(doc.editedPreviewUrl || doc.previewUrl) ? (
+                    <img
+                      src={doc.editedPreviewUrl || doc.previewUrl || ''}
+                      alt={doc.file.name}
+                      className="w-24 h-24 object-contain bg-white border border-slate-200 rounded p-1 shrink-0"
+                    />
+                  ) : (
+                    <div className="w-24 h-24 bg-white border border-slate-200 rounded flex items-center justify-center shrink-0">
+                      <FileText className="w-8 h-8 text-royalblue" />
+                    </div>
+                  )}
+                  <div className="text-xs space-y-1 min-w-0">
+                    <p className="font-bold text-slate-900 truncate">{doc.file.name}</p>
+                    <p className="text-slate-600">{doc.editSummary || 'Original file (unmodified)'}</p>
+                    <p className="text-slate-500">Category: {doc.docCategory} · {printMode} · {copies} copy/copies</p>
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="border-t border-slate-200 px-5 py-3.5 bg-slate-50 flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs text-slate-600">
+                Mode: <strong>{printMode}</strong> · Copies: <strong>{copies}</strong> · Never auto-prints without payment &amp; Admin approval.
+              </p>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setConfirmPreviewOpen(false)}
+                  className="px-4 py-2 text-xs font-semibold text-slate-700 border border-slate-300 bg-white rounded-lg cursor-pointer"
+                >
+                  Edit More
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void handleSubmitOrderConfirmed()}
+                  className="inline-flex items-center gap-2 bg-saffron hover:bg-saffron-dark text-white text-xs sm:text-sm font-extrabold px-5 py-2.5 rounded-lg cursor-pointer"
+                >
+                  <Check className="w-4 h-4" />
+                  Confirm &amp; Calculate Bill
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
     </main>
   );

@@ -19,6 +19,9 @@ interface VisualCropStageProps {
   sideLabel: string;
   accentColor: 'royalblue' | 'saffron';
   lowConfidenceWarning?: boolean;
+  onDragStart?: () => void;
+  onDragEnd?: () => void;
+  maxHeightVh?: number;
 }
 
 type RectDragHandle = 'move' | 'nw' | 'ne' | 'sw' | 'se' | 'n' | 's' | 'e' | 'w';
@@ -41,6 +44,9 @@ export const VisualCropStage: React.FC<VisualCropStageProps> = ({
   sideLabel,
   accentColor,
   lowConfidenceWarning = false,
+  onDragStart,
+  onDragEnd,
+  maxHeightVh = 66,
 }) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [rectDrag, setRectDrag] = useState<{
@@ -85,6 +91,7 @@ export const VisualCropStage: React.FC<VisualCropStageProps> = ({
     const box = containerRef.current?.getBoundingClientRect();
     if (!box || box.width === 0 || box.height === 0) return;
 
+    onDragStart?.();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     setRectDrag({
       handle,
@@ -102,6 +109,7 @@ export const VisualCropStage: React.FC<VisualCropStageProps> = ({
     const box = containerRef.current?.getBoundingClientRect();
     if (!box || box.width === 0 || box.height === 0) return;
 
+    onDragStart?.();
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     setQuadDrag({
       corner,
@@ -203,8 +211,12 @@ export const VisualCropStage: React.FC<VisualCropStageProps> = ({
   };
 
   const handlePointerUp = () => {
+    const wasDragging = Boolean(rectDrag || quadDrag);
     setRectDrag(null);
     setQuadDrag(null);
+    if (wasDragging) {
+      onDragEnd?.();
+    }
   };
 
   const borderClass = lowConfidenceWarning
@@ -232,7 +244,7 @@ export const VisualCropStage: React.FC<VisualCropStageProps> = ({
       className={`bg-slate-100 border rounded-xl p-3 flex select-none overflow-auto ${
         lowConfidenceWarning ? 'border-amber-400 ring-2 ring-amber-200/70' : 'border-slate-200'
       }`}
-      style={{ maxHeight: '66vh', justifyContent: isZoomed ? 'flex-start' : 'center' }}
+      style={{ maxHeight: `${maxHeightVh}vh`, justifyContent: isZoomed ? 'flex-start' : 'center' }}
     >
       <div
         ref={containerRef}
@@ -250,8 +262,9 @@ export const VisualCropStage: React.FC<VisualCropStageProps> = ({
           alt={`Document preview for ${sideLabel}`}
           draggable={false}
           className={`block rounded border border-slate-300 bg-white ${
-            isZoomed ? 'w-full h-auto' : 'max-w-full max-h-[60vh] w-auto h-auto'
+            isZoomed ? 'w-full h-auto' : 'max-w-full w-auto h-auto'
           }`}
+          style={isZoomed ? undefined : { maxHeight: `${Math.max(40, maxHeightVh - 6)}vh` }}
         />
 
         {cropMode === 'QUAD' ? (
@@ -304,7 +317,7 @@ export const VisualCropStage: React.FC<VisualCropStageProps> = ({
                 type="button"
                 aria-label={`Drag perspective corner ${corner.toUpperCase()}`}
                 onPointerDown={(e) => handleQuadPointerDown(e, corner)}
-                className={`absolute w-5 h-5 -ml-2.5 -mt-2.5 rounded-full border-2 border-white shadow-md flex items-center justify-center text-[8px] font-bold text-white cursor-grab active:cursor-grabbing ${handleBg}`}
+                className={`absolute w-7 h-7 sm:w-6 sm:h-6 -ml-3.5 -mt-3.5 sm:-ml-3 sm:-mt-3 rounded-full border-2 border-white shadow-md flex items-center justify-center text-[9px] font-bold text-white cursor-grab active:cursor-grabbing ${handleBg}`}
                 style={{
                   left: `${activeQuad[corner].x * 100}%`,
                   top: `${activeQuad[corner].y * 100}%`,
@@ -372,13 +385,13 @@ export const VisualCropStage: React.FC<VisualCropStageProps> = ({
                 {sideLabel}
               </div>
 
-              {/* 4 Corner Handles */}
+              {/* 4 Corner Handles (touch-friendly) */}
               {(
                 [
-                  ['nw', '-top-2 -left-2 cursor-nwse-resize'],
-                  ['ne', '-top-2 -right-2 cursor-nesw-resize'],
-                  ['sw', '-bottom-2 -left-2 cursor-nesw-resize'],
-                  ['se', '-bottom-2 -right-2 cursor-nwse-resize'],
+                  ['nw', '-top-2.5 -left-2.5 cursor-nwse-resize'],
+                  ['ne', '-top-2.5 -right-2.5 cursor-nesw-resize'],
+                  ['sw', '-bottom-2.5 -left-2.5 cursor-nesw-resize'],
+                  ['se', '-bottom-2.5 -right-2.5 cursor-nwse-resize'],
                 ] as Array<[RectDragHandle, string]>
               ).map(([handle, posClass]) => (
                 <button
@@ -386,17 +399,17 @@ export const VisualCropStage: React.FC<VisualCropStageProps> = ({
                   type="button"
                   aria-label={`Resize ${handle}`}
                   onPointerDown={(e) => handleRectPointerDown(e, handle)}
-                  className={`absolute w-4 h-4 rounded-xs border-2 border-white shadow ${handleBg} ${posClass}`}
+                  className={`absolute w-5 h-5 rounded-xs border-2 border-white shadow ${handleBg} ${posClass}`}
                 />
               ))}
 
-              {/* 4 Edge Handles */}
+              {/* 4 Edge Handles (touch-friendly) */}
               {(
                 [
-                  ['n', '-top-1.5 left-1/2 -translate-x-1/2 w-6 h-3 cursor-ns-resize'],
-                  ['s', '-bottom-1.5 left-1/2 -translate-x-1/2 w-6 h-3 cursor-ns-resize'],
-                  ['w', 'top-1/2 -left-1.5 -translate-y-1/2 w-3 h-6 cursor-ew-resize'],
-                  ['e', 'top-1/2 -right-1.5 -translate-y-1/2 w-3 h-6 cursor-ew-resize'],
+                  ['n', '-top-2 left-1/2 -translate-x-1/2 w-8 h-3.5 cursor-ns-resize'],
+                  ['s', '-bottom-2 left-1/2 -translate-x-1/2 w-8 h-3.5 cursor-ns-resize'],
+                  ['w', 'top-1/2 -left-2 -translate-y-1/2 w-3.5 h-8 cursor-ew-resize'],
+                  ['e', 'top-1/2 -right-2 -translate-y-1/2 w-3.5 h-8 cursor-ew-resize'],
                 ] as Array<[RectDragHandle, string]>
               ).map(([handle, posClass]) => (
                 <button

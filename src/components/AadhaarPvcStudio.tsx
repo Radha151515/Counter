@@ -9,9 +9,13 @@ import {
   FileText,
   KeyRound,
   Layers,
+  Link2,
   Loader2,
   Lock,
+  Maximize2,
+  Minimize2,
   Printer,
+  Redo2,
   RefreshCw,
   RotateCcw,
   RotateCw,
@@ -21,6 +25,7 @@ import {
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  Undo2,
   Upload,
   ZoomIn,
   ZoomOut,
@@ -54,6 +59,21 @@ import {
   RotationDegrees,
 } from '../lib/aadhaarPvcEngine';
 import { cropRectToQuad, hasSignificantAdjustments, quadToBoundingCrop } from '../lib/pvcImageProcessing';
+import {
+  applyNormalizedCropToTarget,
+  ASPECT_PRESET_META,
+  AspectPresetId,
+  autoDetectSkewAngleFromUrl,
+  clampFineAngle,
+  cloneQuad,
+  computeLowResWarning,
+  createHistoryStack,
+  fitCropToAspectRatio,
+  getAspectPresetRatio,
+  pushHistory,
+  stepRedo,
+  stepUndo,
+} from '../lib/documentCropEngine';
 import type { PvcPrinterSettings, PvcPrintJobRecord } from '../types';
 import { apiRequest } from '../lib/api';
 import { CropStageMode, VisualCropStage } from './VisualCropStage';
@@ -154,6 +174,23 @@ export const AadhaarPvcStudio: React.FC<AadhaarPvcStudioProps> = ({
   const [showOriginalCompare, setShowOriginalCompare] = useState<boolean>(false);
   const [jpegQualityPercent, setJpegQualityPercent] = useState<95 | 97 | 98 | 100>(97);
   const [includeBackSide, setIncludeBackSide] = useState(true);
+  const [sameCropForBoth, setSameCropForBoth] = useState(true);
+  const [aspectPreset, setAspectPreset] = useState<AspectPresetId>('PVC_85_6X54');
+  const [targetDpi, setTargetDpi] = useState<300 | 600>(300);
+  const [isFullScreen, setIsFullScreen] = useState(false);
+
+  // Undo / Redo history per side
+  type SideHistoryEntry = {
+    crop: NormalizedCropRect;
+    quad: PerspectiveQuad | null;
+    cropMode: CropStageMode;
+    rotation: RotationDegrees;
+    fineAngle: number;
+    adjustments: CardAdjustmentSettings;
+  };
+  const [frontHistory, setFrontHistory] = useState(() => createHistoryStack<SideHistoryEntry>(30));
+  const [backHistory, setBackHistory] = useState(() => createHistoryStack<SideHistoryEntry>(30));
+  const dragSnapshotRef = useRef<SideHistoryEntry | null>(null);
 
   // Preview surfaces & thumbnails
   const [frontSurface, setFrontSurface] = useState<RenderedPreviewSurface | null>(null);
@@ -182,7 +219,11 @@ export const AadhaarPvcStudio: React.FC<AadhaarPvcStudioProps> = ({
 
   const activeCardW = printerPreset === 'EPSON_L8050_PVC' ? EPSON_L8050_PRESET.widthMm : PVC_WIDTH_MM;
   const activeCardH = printerPreset === 'EPSON_L8050_PVC' ? EPSON_L8050_PRESET.heightMm : PVC_HEIGHT_MM;
-  const activeAspectRatio = activeCardW / activeCardH;
+  const activeAspectRatio =
+    aspectPreset === 'ORIGINAL'
+      ? (frontSurface ? frontSurface.width / Math.max(1, frontSurface.height) : activeCardW / activeCardH)
+      : getAspectPresetRatio(aspectPreset, aspectPreset === 'PHOTO_4X6' || aspectPreset === 'A4' ? 'PORTRAIT' : 'LANDSCAPE') ||
+        activeCardW / activeCardH;
 
   useEffect(() => {
     if (pvcSettings?.pvc_tray_verified) {
@@ -807,6 +848,131 @@ export const AadhaarPvcStudio: React.FC<AadhaarPvcStudioProps> = ({
     }
   };
 
+  const captureSideEntry = (side: 'front' | 'back'): SideHistoryEntry =>
+    side === 'front'
+      ? {
+          crop: { ...frontCrop },
+          quad: cloneQuad(frontQuad),
+          cropMode: frontCropMode,
+          rotation: frontRotation,
+          fineAngle: frontFineAngle,
+          adjustments: { ...frontAdjustments },
+        }
+      : {
+          crop: { ...backCrop },
+          quad: cloneQuad(backQuad),
+          cropMode: backCropMode,
+          rotation: backRotation,
+          fineAngle: backFineAngle,
+          adjustments: { ...backAdjustments },
+        };
+
+  const pushSideSnapshot = (side: 'front' | 'back', entry?: SideHistoryEntry) => {
+    const snap = entry || captureSideEntry(side);
+    if (side === 'front') setFrontHistory((h) => pushHistory(h, snap));
+    else setBackHistory((h) => pushHistory(h, snap));
+  };
+
+  const applySideEntry = async (side: 'front' | 'back', entry: SideHistoryEntry) => {
+    clearExportBundle();
+    if (side === 'front') {
+      setFrontCrop({ ...entry.crop });
+      setFrontQuad(cloneQuad(entry.quad));
+      setFrontCropMode(entry.cropMode);
+      setFrontAdjustments({ ...entry.adjustments });
+      if (entry.rotation !== frontRotation || entry.fineAngle !== frontFineAngle) {
+        setFrontRotation(entry.rotation);
+        setFrontFineAngle(entry.fineAngle);
+        await renderSurfaceForSide('front', sourceMode, entry.rotation, entry.fineAngle, frontPdfPage, false);
+      }
+    } else {
+      setBackCrop({ ...entry.crop });
+      setBackQuad(cloneQuad(entry.quad));
+      setBackCropMode(entry.cropMode);
+      setBackAdjustments({ ...entry.adjustments });
+      if (entry.rotation !== backRotation || entry.fineAngle !== backFineAngle) {
+        setBackRotation(entry.rotation);
+        setBackFineAngle(entry.fineAngle);
+        await renderSurfaceForSide('back', sourceMode, entry.rotation, entry.fineAngle, backPdfPage, false);
+      }
+    }
+  };
+
+  const handleUndoSide = async (side: 'front' | 'back') => {
+    const current = captureSideEntry(side);
+    const res = stepUndo(side === 'front' ? frontHistory : backHistory, current);
+    if (!res) return;
+    if (side === 'front') setFrontHistory(res.stack);
+    else setBackHistory(res.stack);
+    await applySideEntry(side, res.state);
+  };
+
+  const handleRedoSide = async (side: 'front' | 'back') => {
+    const current = captureSideEntry(side);
+    const res = stepRedo(side === 'front' ? frontHistory : backHistory, current);
+    if (!res) return;
+    if (side === 'front') setFrontHistory(res.stack);
+    else setBackHistory(res.stack);
+    await applySideEntry(side, res.state);
+  };
+
+  const handleApplyFrontCropToBack = () => {
+    if (!backSurface) return;
+    clearExportBundle();
+    pushSideSnapshot('back');
+    const mapped = applyNormalizedCropToTarget(frontCrop, backSurface.width, backSurface.height);
+    setBackCrop(mapped);
+    setBackQuad(frontCropMode === 'QUAD' ? cloneQuad(frontQuad) : null);
+    setBackCropMode(frontCropMode);
+    setStatusNote('Applied Front crop proportions to Back side (normalized %). You can still fine-tune Back individually.');
+  };
+
+  const handleAutoDeskewSide = async (side: 'front' | 'back') => {
+    const surf = side === 'front' ? frontSurface : backSurface;
+    if (!surf) return;
+    setBusyText(`Auto-straightening ${side.toUpperCase()} side...`);
+    try {
+      const delta = await autoDetectSkewAngleFromUrl(surf.blobUrl);
+      if (Math.abs(delta) < 0.2) {
+        setStatusNote(`${side.toUpperCase()} side is already straight.`);
+        return;
+      }
+      pushSideSnapshot(side);
+      const current = side === 'front' ? frontFineAngle : backFineAngle;
+      const nextAngle = clampFineAngle(current + delta);
+      await handleFineAngleChange(side, nextAngle);
+      setStatusNote(`${side.toUpperCase()} straightened by ${delta > 0 ? '+' : ''}${delta.toFixed(1)}° (now ${nextAngle.toFixed(1)}°).`);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Auto-straighten failed');
+    } finally {
+      setBusyText('');
+    }
+  };
+
+  const handleSelectAspectPreset = (nextPreset: AspectPresetId) => {
+    setAspectPreset(nextPreset);
+    const meta = ASPECT_PRESET_META[nextPreset];
+    setLockPvcRatio(meta.locked);
+    const targetRatio = getAspectPresetRatio(
+      nextPreset,
+      nextPreset === 'PHOTO_4X6' || nextPreset === 'A4' ? 'PORTRAIT' : 'LANDSCAPE',
+    );
+    const surf = activeStep === 'CROP_BACK' ? backSurface : frontSurface;
+    if (nextPreset !== 'ORIGINAL' && targetRatio && surf) {
+      if (activeStep === 'CROP_BACK') {
+        pushSideSnapshot('back');
+        setBackCrop((prev) => fitCropToAspectRatio(prev, surf.width, surf.height, targetRatio));
+      } else {
+        pushSideSnapshot('front');
+        const nextCrop = fitCropToAspectRatio(frontCrop, surf.width, surf.height, targetRatio);
+        setFrontCrop(nextCrop);
+        if (sameCropForBoth && includeBackSide && backSurface) {
+          setBackCrop(applyNormalizedCropToTarget(nextCrop, backSurface.width, backSurface.height));
+        }
+      }
+    }
+  };
+
   const handleChangePdfPage = async (side: 'front' | 'back', nextPage: number) => {
     clearExportBundle();
     if (side === 'front') {
@@ -916,6 +1082,7 @@ export const AadhaarPvcStudio: React.FC<AadhaarPvcStudioProps> = ({
           safetyMarginMm,
           printerPreset,
           jpegQuality: jpegQualityPercent / 100,
+          targetDpi: printerPreset === 'EPSON_L8050_PVC' ? 300 : targetDpi,
         },
       );
 
@@ -1187,6 +1354,23 @@ export const AadhaarPvcStudio: React.FC<AadhaarPvcStudioProps> = ({
                 <option value={100}>100% (Max)</option>
               </select>
             </label>
+
+            {printerPreset === 'STANDARD_PVC_600DPI' && (
+              <label className="inline-flex items-center gap-1.5 text-slate-700 font-medium">
+                <span>Output DPI:</span>
+                <select
+                  value={targetDpi}
+                  onChange={(e) => {
+                    clearExportBundle();
+                    setTargetDpi(Number(e.target.value) as 300 | 600);
+                  }}
+                  className="border border-royalblue/40 rounded-md px-2 py-1 bg-blue-50/40 font-mono font-bold text-royalblue"
+                >
+                  <option value={300}>300 DPI (1011×638 px)</option>
+                  <option value={600}>600 DPI (2022×1276 px)</option>
+                </select>
+              </label>
+            )}
           </div>
 
           <div className="flex flex-wrap items-center gap-2 font-mono text-[11px] text-slate-600">
@@ -1421,6 +1605,21 @@ export const AadhaarPvcStudio: React.FC<AadhaarPvcStudioProps> = ({
                 Front + Back
               </label>
 
+              {includeBackSide && (
+                <label className="inline-flex items-center gap-1.5 text-xs font-semibold text-royalblue bg-blue-50 border border-royalblue/30 px-2.5 py-1.5 rounded-lg cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={sameCropForBoth}
+                    onChange={(e) => {
+                      const next = e.target.checked;
+                      setSameCropForBoth(next);
+                      if (next && backSurface) handleApplyFrontCropToBack();
+                    }}
+                  />
+                  Apply Same Crop to Both Sides
+                </label>
+              )}
+
               <button
                 type="button"
                 disabled={!canExport || Boolean(busyText)}
@@ -1430,15 +1629,15 @@ export const AadhaarPvcStudio: React.FC<AadhaarPvcStudioProps> = ({
                 {busyText ? <Loader2 className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
                 {printerPreset === 'EPSON_L8050_PVC'
                   ? 'Generate 300 DPI JPG & PDF'
-                  : 'Generate High Quality JPG & PDF'}
+                  : `Generate ${targetDpi} DPI JPG & PDF`}
               </button>
             </div>
           </div>
 
           {/* CROP FRONT OR CROP BACK STAGE */}
           {(activeStep === 'CROP_FRONT' || activeStep === 'CROP_BACK') && (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-              <div className="lg:col-span-8 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+            <div className={isFullScreen ? 'fixed inset-0 z-50 bg-slate-100 p-4 overflow-y-auto grid grid-cols-1 lg:grid-cols-12 gap-4 items-start' : 'grid grid-cols-1 lg:grid-cols-12 gap-6 items-start'}>
+              <div className={`${isFullScreen ? 'lg:col-span-9' : 'lg:col-span-8'} bg-white border border-slate-200 rounded-xl p-5 space-y-4`}>
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
                   <div>
                     <h3 className="text-sm sm:text-base font-bold text-royalblue">
@@ -1480,7 +1679,91 @@ export const AadhaarPvcStudio: React.FC<AadhaarPvcStudioProps> = ({
                     >
                       Reset Crop
                     </button>
+
+                    {includeBackSide && backSurface && (
+                      <button
+                        type="button"
+                        onClick={handleApplyFrontCropToBack}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-royalblue bg-blue-50 border border-royalblue/30 rounded-md hover:bg-blue-100 cursor-pointer"
+                      >
+                        <Link2 className="w-3.5 h-3.5" />
+                        Apply to Both
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      disabled={(currentSide === 'front' ? frontHistory : backHistory).past.length === 0}
+                      onClick={() => void handleUndoSide(currentSide)}
+                      className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-semibold bg-white border border-slate-300 rounded-md disabled:opacity-40 cursor-pointer"
+                      title="Undo"
+                    >
+                      <Undo2 className="w-3.5 h-3.5" />
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={(currentSide === 'front' ? frontHistory : backHistory).future.length === 0}
+                      onClick={() => void handleRedoSide(currentSide)}
+                      className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-semibold bg-white border border-slate-300 rounded-md disabled:opacity-40 cursor-pointer"
+                      title="Redo"
+                    >
+                      <Redo2 className="w-3.5 h-3.5" />
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => setIsFullScreen((v) => !v)}
+                      className="inline-flex items-center gap-1 px-2 py-1.5 text-xs font-semibold bg-white border border-slate-300 rounded-md hover:bg-slate-50 cursor-pointer"
+                      title={isFullScreen ? 'Exit full screen' : 'Full screen editor'}
+                    >
+                      {isFullScreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+                    </button>
                   </div>
+                </div>
+
+                {/* Aspect Ratio Presets & Low-Resolution Warning */}
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-semibold text-slate-600">Aspect Preset:</span>
+                    {(Object.keys(ASPECT_PRESET_META) as AspectPresetId[]).map((presetId) => (
+                      <button
+                        key={presetId}
+                        type="button"
+                        onClick={() => handleSelectAspectPreset(presetId)}
+                        className={`px-2 py-1 rounded border font-semibold cursor-pointer ${
+                          aspectPreset === presetId
+                            ? 'bg-royalblue text-white border-royalblue'
+                            : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+                        }`}
+                      >
+                        {ASPECT_PRESET_META[presetId].label}
+                      </button>
+                    ))}
+                  </div>
+                  {currentSurface && (() => {
+                    const lr = computeLowResWarning(
+                      currentSurface.width,
+                      currentSurface.height,
+                      currentCrop,
+                      printerPreset === 'EPSON_L8050_PVC' ? 'PVC_EPSON_86X54' : 'PVC_85_6X54',
+                      printerPreset === 'EPSON_L8050_PVC' ? 300 : targetDpi,
+                      'LANDSCAPE',
+                    );
+                    if (!lr.isLowRes) {
+                      return (
+                        <span className="text-[11px] font-mono text-emerald-700 font-semibold">
+                          Src ~{lr.effectiveDpi} DPI (Good)
+                        </span>
+                      );
+                    }
+                    return (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-300 rounded px-2 py-0.5">
+                        <AlertTriangle className="w-3 h-3" />
+                        Low Res (~{lr.effectiveDpi} DPI)
+                      </span>
+                    );
+                  })()}
                 </div>
 
                 {/* Detection Confidence / Manual Crop Safeguard Alert */}
@@ -1611,18 +1894,38 @@ export const AadhaarPvcStudio: React.FC<AadhaarPvcStudioProps> = ({
                     <div className="flex items-center gap-2">
                       <SlidersHorizontal className="w-3.5 h-3.5 text-slate-500" />
                       <label className="text-slate-700 font-medium whitespace-nowrap">
-                        Tilt: <span className="font-mono tabular-nums">{currentFineAngle.toFixed(1)}°</span>
+                        Tilt:
                       </label>
                       <input
                         type="range"
-                        min={-10}
-                        max={10}
+                        min={-15}
+                        max={15}
+                        step={0.1}
+                        value={currentFineAngle}
+                        disabled={!currentSurface}
+                        onChange={(e) => void handleFineAngleChange(currentSide, clampFineAngle(Number(e.target.value)))}
+                        className="w-24 accent-royalblue"
+                      />
+                      <input
+                        type="number"
+                        min={-15}
+                        max={15}
                         step={0.5}
                         value={currentFineAngle}
                         disabled={!currentSurface}
-                        onChange={(e) => void handleFineAngleChange(currentSide, Number(e.target.value))}
-                        className="w-24 accent-royalblue"
+                        onChange={(e) => void handleFineAngleChange(currentSide, clampFineAngle(Number(e.target.value)))}
+                        className="w-14 border border-slate-300 rounded px-1 py-0.5 font-mono text-right bg-white"
+                        aria-label="Manual fine rotation angle"
                       />
+                      <span className="font-mono text-slate-500">°</span>
+                      <button
+                        type="button"
+                        disabled={!currentSurface || Boolean(busyText)}
+                        onClick={() => void handleAutoDeskewSide(currentSide)}
+                        className="text-saffron font-bold hover:underline cursor-pointer whitespace-nowrap"
+                      >
+                        Deskew
+                      </button>
                       {currentFineAngle !== 0 && (
                         <button
                           type="button"
@@ -1811,11 +2114,24 @@ export const AadhaarPvcStudio: React.FC<AadhaarPvcStudioProps> = ({
                       surfaceWidth={currentSurface.width}
                       surfaceHeight={currentSurface.height}
                       crop={currentCrop}
+                      onDragStart={() => {
+                        dragSnapshotRef.current = captureSideEntry(currentSide);
+                      }}
+                      onDragEnd={() => {
+                        if (dragSnapshotRef.current) {
+                          pushSideSnapshot(currentSide, dragSnapshotRef.current);
+                          dragSnapshotRef.current = null;
+                        }
+                      }}
                       onChange={(next) => {
                         clearExportBundle();
                         if (currentSide === 'front') {
                           setFrontCrop(next);
                           setFrontQuad(null);
+                          if (sameCropForBoth && includeBackSide && backSurface) {
+                            setBackCrop(applyNormalizedCropToTarget(next, backSurface.width, backSurface.height));
+                            setBackQuad(null);
+                          }
                         } else {
                           setBackCrop(next);
                           setBackQuad(null);
@@ -1828,6 +2144,11 @@ export const AadhaarPvcStudio: React.FC<AadhaarPvcStudioProps> = ({
                         if (currentSide === 'front') {
                           setFrontQuad(nextQuad);
                           setFrontCrop(bbox);
+                          if (sameCropForBoth && includeBackSide && backSurface) {
+                            setBackQuad(cloneQuad(nextQuad));
+                            setBackCrop(applyNormalizedCropToTarget(bbox, backSurface.width, backSurface.height));
+                            setBackCropMode('QUAD');
+                          }
                         } else {
                           setBackQuad(nextQuad);
                           setBackCrop(bbox);
@@ -1840,6 +2161,7 @@ export const AadhaarPvcStudio: React.FC<AadhaarPvcStudioProps> = ({
                       sideLabel={`${currentSide.toUpperCase()} (${activeCardW}×${activeCardH}mm)`}
                       accentColor={currentSide === 'front' ? 'royalblue' : 'saffron'}
                       lowConfidenceWarning={Boolean(currentDetectionInfo?.manualCropRequired)}
+                      maxHeightVh={isFullScreen ? 72 : 66}
                     />
                   )
                 ) : (
@@ -1889,8 +2211,8 @@ export const AadhaarPvcStudio: React.FC<AadhaarPvcStudioProps> = ({
                 </div>
               </div>
 
-              {/* Right 4 cols: Live 1:1 Previews */}
-              <div className="lg:col-span-4 bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+              {/* Right col: Live 1:1 Previews */}
+              <div className={`${isFullScreen ? 'lg:col-span-3' : 'lg:col-span-4'} bg-white border border-slate-200 rounded-xl p-5 space-y-4`}>
                 <div>
                   <h3 className="text-sm font-bold text-royalblue">Live 1:1 Final Output Preview</h3>
                   <p className="text-[11px] text-slate-500 mt-0.5">
@@ -1952,7 +2274,7 @@ export const AadhaarPvcStudio: React.FC<AadhaarPvcStudioProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
                   <div>
                     <h3 className="text-base font-bold text-royalblue">
-                      Preview Front &amp; Back ({activeCardW} × {activeCardH} mm Landscape)
+                      FINAL PRINT PREVIEW – CONFIRM PRINT ({activeCardW} × {activeCardH} mm Landscape)
                     </h3>
                     <p className="text-xs text-slate-500">
                       जांच लें कि फ़ोटो, QR कोड, नाम और पता साफ़ हैं और कोई अतिरिक्त बॉर्डर या स्ट्रेचिंग नहीं है।
