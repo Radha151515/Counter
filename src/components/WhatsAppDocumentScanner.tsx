@@ -27,30 +27,37 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { detectLocalFileType, formatBytes, loadHtmlImageFromFile, RotationDegrees } from '../lib/aadhaarPvcEngine';
+import {
+  detectLocalFileType,
+  formatBytes,
+  loadHtmlImageFromFile,
+  openLocalPdfDocument,
+  RotationDegrees,
+} from '../lib/aadhaarPvcEngine';
 import { apiRequest, formatRupees } from '../lib/api';
 import { NEUTRAL_CARD_ADJUSTMENTS, quadToBoundingCrop } from '../lib/pvcImageProcessing';
 import {
   A4LayoutPlan,
   A4Orientation,
   autoDetectDocumentOnImage,
+  CombinedA4Item,
   computeA4OnePageLayout,
   createStoredZipBytes,
   exportScannedJpgBytes300Dpi,
   FULL_IMAGE_QUAD,
-  generateMultiPageA4PdfBytes,
-  generateOnePageA4PdfBytes,
-  PreparedScanImage,
+  generateCombinedA4PdfBytes,
   renderScannedDocumentToCanvas,
   ScanFilterMode,
   ScannerDocDetection,
   ScannerLayoutMode,
   ScannerPageEditState,
+  validateScannerUploadMeta,
 } from '../lib/whatsappScannerEngine';
 import type { ActiveCustomerOrderSession } from '../types';
 import { VisualCropStage } from './VisualCropStage';
 
-interface ScannedDocItem {
+interface ScannedImageDocItem {
+  kind: 'IMAGE';
   id: string;
   file: File; // original file preserved completely untouched
   name: string;
@@ -66,6 +73,37 @@ interface ScannedDocItem {
   rotatedPreviewUrl: string; // full rotated (uncropped) image URL for VisualCropStage
   rotatedWidth: number;
   rotatedHeight: number;
+  selected: boolean;
+}
+
+interface ScannedPdfPageItem {
+  kind: 'PDF_PAGE';
+  id: string;
+  file: File; // original untouched PDF file
+  sourcePdfId: string;
+  sourcePdfBytes: Uint8Array; // shared original bytes for lossless vector export
+  sourcePdfName: string;
+  sourcePageNumber: number; // 1-based
+  sourcePageCount: number;
+  name: string;
+  rotation: RotationDegrees;
+  originalUrl: string; // crisp unrotated PDF.js thumbnail URL
+  previewUrl: string; // rotated PDF.js thumbnail URL for UI preview
+  pageWidthPt: number;
+  pageHeightPt: number;
+  processedWidth: number; // effective display width (respecting rotation)
+  processedHeight: number; // effective display height (respecting rotation)
+  isIdCardSide: 'NONE';
+  selected: boolean;
+}
+
+type ScannedDocItem = ScannedImageDocItem | ScannedPdfPageItem;
+
+interface UploadedPdfSource {
+  id: string;
+  file: File;
+  name: string;
+  pageCount: number;
 }
 
 type WorkflowStep = 'UPLOAD' | 'SCAN' | 'EDIT' | 'PREVIEW' | 'EXPORT';
@@ -167,6 +205,21 @@ function canvasToObjectUrl(canvas: HTMLCanvasElement): Promise<string> {
   });
 }
 
+function buildRotatedThumbnailFromUrl(imgUrl: string, rotation: RotationDegrees): Promise<{
+  url: string;
+  width: number;
+  height: number;
+}> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => {
+      buildRotatedSourceData(img, rotation).then(resolve).catch(reject);
+    };
+    img.onerror = () => reject(new Error('THUMBNAIL_ROTATE_FAILED'));
+    img.src = imgUrl;
+  });
+}
+
 function triggerDownload(blobUrl: string, filename: string) {
   const a = document.createElement('a');
   a.href = blobUrl;
@@ -188,12 +241,14 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
 }) => {
   const [step, setStep] = useState<WorkflowStep>('UPLOAD');
   const [docs, setDocs] = useState<ScannedDocItem[]>([]);
+  const [pdfSources, setPdfSources] = useState<UploadedPdfSource[]>([]);
   const [selectedId, setSelectedId] = useState<string>('');
   const [isDragging, setIsDragging] = useState(false);
 
   // Edit stage view state
   const [stageZoom, setStageZoom] = useState(1);
   const [showCompareOriginal, setShowCompareOriginal] = useState(false);
+  const [activePreviewPageIndex, setActivePreviewPageIndex] = useState(0);
 
   // A4 Layout options
   const [layoutMode, setLayoutMode] = useState<ScannerLayoutMode>('ONE_PAGE');
@@ -233,14 +288,24 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
     };
   }, []);
 
+  const activeDocs = useMemo(() => docs.filter((d) => d.selected), [docs]);
+  const imageDocs = useMemo(
+    () => activeDocs.filter((d): d is ScannedImageDocItem => d.kind === 'IMAGE'),
+    [activeDocs],
+  );
+  const pdfPageDocs = useMemo(
+    () => activeDocs.filter((d): d is ScannedPdfPageItem => d.kind === 'PDF_PAGE'),
+    [activeDocs],
+  );
+
   const selectedDoc = useMemo(
-    () => docs.find((d) => d.id === selectedId) || docs[0] || null,
-    [docs, selectedId],
+    () => docs.find((d) => d.id === selectedId) || activeDocs[0] || docs[0] || null,
+    [docs, activeDocs, selectedId],
   );
 
   const rerenderDocOutputs = useCallback(
     async (
-      item: Pick<ScannedDocItem, 'image' | 'edit' | 'rotatedPreviewUrl' | 'rotatedWidth' | 'rotatedHeight'>,
+      item: Pick<ScannedImageDocItem, 'image' | 'edit' | 'rotatedPreviewUrl' | 'rotatedWidth' | 'rotatedHeight'>,
       rotationChanged: boolean,
     ) => {
       let rotatedPreviewUrl = item.rotatedPreviewUrl;
@@ -271,80 +336,193 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
     if (fileList.length === 0) return;
     setErrorMsg('');
     setStatusMsg('');
-    setBusyText(`Loading ${fileList.length} WhatsApp image${fileList.length > 1 ? 's' : ''} privately...`);
+    setBusyText(`Loading ${fileList.length} selected file${fileList.length > 1 ? 's' : ''} privately...`);
 
     const added: ScannedDocItem[] = [];
+    const addedPdfSources: UploadedPdfSource[] = [];
     const rejected: string[] = [];
+    let imageAddedCount = 0;
+    let pdfFileAddedCount = 0;
+    let pdfPageAddedCount = 0;
 
     try {
       for (const file of fileList) {
-        if (file.size > 15 * 1024 * 1024) {
-          rejected.push(`${file.name} (> 15 MB)`);
-          continue;
-        }
+        let kind: 'pdf' | 'jpeg' | 'png';
         try {
-          const kind = await detectLocalFileType(file);
-          if (kind !== 'jpeg' && kind !== 'png') {
-            rejected.push(`${file.name} (only JPG/JPEG/PNG supported)`);
-            continue;
-          }
+          kind = await detectLocalFileType(file);
         } catch {
-          rejected.push(`${file.name} (invalid image file signature)`);
+          rejected.push(`${file.name} (unsupported file — only JPG, JPEG, PNG, and PDF are allowed)`);
           continue;
         }
 
-        const loaded = await loadHtmlImageFromFile(file);
-        trackUrl(loaded.objectUrl);
-
-        const defaultEdit: ScannerPageEditState = {
-          rotation: 0,
-          quad: {
-            tl: { ...FULL_IMAGE_QUAD.tl },
-            tr: { ...FULL_IMAGE_QUAD.tr },
-            br: { ...FULL_IMAGE_QUAD.br },
-            bl: { ...FULL_IMAGE_QUAD.bl },
-          },
-          filterMode: 'ORIGINAL',
-          adjustments: { ...NEUTRAL_CARD_ADJUSTMENTS },
-        };
-
-        const rotData = await buildRotatedSourceData(loaded.image, 0);
-        trackUrl(rotData.url);
-
-        added.push({
-          id: crypto.randomUUID(),
-          file,
-          name: file.name,
-          originalUrl: loaded.objectUrl,
-          image: loaded.image,
-          edit: defaultEdit,
-          undoStack: [],
-          detection: null,
-          isIdCardSide: 'NONE',
-          previewUrl: rotData.url,
-          processedWidth: rotData.width,
-          processedHeight: rotData.height,
-          rotatedPreviewUrl: rotData.url,
-          rotatedWidth: rotData.width,
-          rotatedHeight: rotData.height,
+        const validation = validateScannerUploadMeta({
+          filename: file.name,
+          sizeBytes: file.size,
+          detectedKind: kind,
         });
+        if (!validation.ok) {
+          rejected.push(`${file.name} (${validation.reason})`);
+          continue;
+        }
+
+        if (kind === 'pdf') {
+          setBusyText(`Reading PDF pages from ${file.name} (original quality preserved)...`);
+          const pdfBytes = new Uint8Array(await file.arrayBuffer());
+          let pdfDoc: Awaited<ReturnType<typeof openLocalPdfDocument>> | null = null;
+          try {
+            pdfDoc = await openLocalPdfDocument(pdfBytes);
+            const sourcePdfId = crypto.randomUUID();
+            const pageCount = pdfDoc.numPages;
+            if (pageCount < 1) {
+              rejected.push(`${file.name} (PDF has no pages)`);
+              continue;
+            }
+            if (pageCount > 100) {
+              rejected.push(`${file.name} (${pageCount} pages exceeds 100-page browser limit)`);
+              continue;
+            }
+
+            addedPdfSources.push({
+              id: sourcePdfId,
+              file,
+              name: file.name,
+              pageCount,
+            });
+
+            for (let p = 1; p <= pageCount; p++) {
+              setBusyText(`Rendering thumbnail ${p}/${pageCount} for ${file.name}...`);
+              const page = await pdfDoc.doc.getPage(p);
+              const baseVp = page.getViewport({ scale: 1 });
+              // Crisp thumbnail only — actual PDF export embeds original untouched vector page
+              const thumbScale = Math.min(2.0, Math.max(0.7, 900 / Math.max(baseVp.width, baseVp.height)));
+              const vp = page.getViewport({ scale: thumbScale });
+              const c = document.createElement('canvas');
+              c.width = Math.max(1, Math.round(vp.width));
+              c.height = Math.max(1, Math.round(vp.height));
+              const ctx = c.getContext('2d');
+              if (!ctx) throw new Error('CANVAS_CONTEXT_UNAVAILABLE');
+              ctx.fillStyle = '#FFFFFF';
+              ctx.fillRect(0, 0, c.width, c.height);
+              await page.render({ canvasContext: ctx, viewport: vp, canvas: c }).promise;
+              const thumbUrl = trackUrl(await canvasToObjectUrl(c));
+              c.width = 0;
+              c.height = 0;
+              page.cleanup();
+
+              added.push({
+                kind: 'PDF_PAGE',
+                id: crypto.randomUUID(),
+                file,
+                sourcePdfId,
+                sourcePdfBytes: pdfBytes,
+                sourcePdfName: file.name,
+                sourcePageNumber: p,
+                sourcePageCount: pageCount,
+                name: pageCount > 1 ? `${file.name} (Page ${p}/${pageCount})` : file.name,
+                rotation: 0,
+                originalUrl: thumbUrl,
+                previewUrl: thumbUrl,
+                pageWidthPt: baseVp.width,
+                pageHeightPt: baseVp.height,
+                processedWidth: Math.round(baseVp.width),
+                processedHeight: Math.round(baseVp.height),
+                isIdCardSide: 'NONE',
+                selected: true,
+              });
+              pdfPageAddedCount += 1;
+            }
+            pdfFileAddedCount += 1;
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Unable to read PDF';
+            if (msg === 'PDF_PASSWORD_REQUIRED' || msg === 'PDF_PASSWORD_INCORRECT') {
+              rejected.push(`${file.name} (password-protected PDF — please unlock it before uploading)`);
+            } else {
+              rejected.push(`${file.name} (could not read PDF: ${msg})`);
+            }
+          } finally {
+            if (pdfDoc) await pdfDoc.destroy();
+          }
+          continue;
+        }
+
+        // Standard WhatsApp JPG/JPEG/PNG image upload (unchanged local workflow)
+        try {
+          const loaded = await loadHtmlImageFromFile(file);
+          trackUrl(loaded.objectUrl);
+
+          const defaultEdit: ScannerPageEditState = {
+            rotation: 0,
+            quad: {
+              tl: { ...FULL_IMAGE_QUAD.tl },
+              tr: { ...FULL_IMAGE_QUAD.tr },
+              br: { ...FULL_IMAGE_QUAD.br },
+              bl: { ...FULL_IMAGE_QUAD.bl },
+            },
+            filterMode: 'ORIGINAL',
+            adjustments: { ...NEUTRAL_CARD_ADJUSTMENTS },
+          };
+
+          const rotData = await buildRotatedSourceData(loaded.image, 0);
+          trackUrl(rotData.url);
+
+          added.push({
+            kind: 'IMAGE',
+            id: crypto.randomUUID(),
+            file,
+            name: file.name,
+            originalUrl: loaded.objectUrl,
+            image: loaded.image,
+            edit: defaultEdit,
+            undoStack: [],
+            detection: null,
+            isIdCardSide: 'NONE',
+            previewUrl: rotData.url,
+            processedWidth: rotData.width,
+            processedHeight: rotData.height,
+            rotatedPreviewUrl: rotData.url,
+            rotatedWidth: rotData.width,
+            rotatedHeight: rotData.height,
+            selected: true,
+          });
+          imageAddedCount += 1;
+        } catch {
+          rejected.push(`${file.name} (could not decode image)`);
+        }
+      }
+
+      if (addedPdfSources.length > 0) {
+        setPdfSources((prev) => [...prev, ...addedPdfSources]);
       }
 
       if (added.length > 0) {
+        const hadDocs = docs.length > 0;
         setDocs((prev) => {
           const next = [...prev, ...added];
           if (!selectedId) setSelectedId(added[0].id);
           return next;
         });
+        // If customer starts directly with a multi-page PDF, default view to Multi-Page A4 so text stays full size
+        if (!hadDocs && pdfPageAddedCount > 1) {
+          setLayoutMode('MULTI_PAGE');
+        }
+        const parts: string[] = [];
+        if (imageAddedCount > 0) {
+          parts.push(`${imageAddedCount} image${imageAddedCount > 1 ? 's' : ''}`);
+        }
+        if (pdfFileAddedCount > 0) {
+          parts.push(
+            `${pdfFileAddedCount} PDF${pdfFileAddedCount > 1 ? 's' : ''} (${pdfPageAddedCount} page${pdfPageAddedCount > 1 ? 's' : ''}, original vector quality preserved)`,
+          );
+        }
         setStatusMsg(
-          `Loaded ${added.length} image${added.length > 1 ? 's' : ''} locally (originals preserved untouched). Click "Auto Scan All" or proceed to Scan.`,
+          `Loaded ${parts.join(' and ')} locally. You can select/deselect PDF pages, reorder items, auto-scan photos, or go directly to Preview & Download.`,
         );
       }
       if (rejected.length > 0) {
         setErrorMsg(`Skipped invalid file(s): ${rejected.join(', ')}`);
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Unable to load uploaded images');
+      setErrorMsg(err instanceof Error ? err.message : 'Unable to load uploaded files');
     } finally {
       setBusyText('');
     }
@@ -361,30 +539,109 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
     });
   };
 
+  const handleMoveActiveDoc = (docId: string, delta: -1 | 1) => {
+    const idx = docs.findIndex((d) => d.id === docId);
+    if (idx === -1) return;
+    handleMoveDoc(idx, delta);
+  };
+
+  const handleTogglePdfPageSelected = (docId: string) => {
+    setDocs((prev) => prev.map((d) => (d.id === docId ? { ...d, selected: !d.selected } : d)));
+  };
+
+  const handleSetAllPagesForPdf = (sourcePdfId: string, selected: boolean) => {
+    setDocs((prev) =>
+      prev.map((d) => (d.kind === 'PDF_PAGE' && d.sourcePdfId === sourcePdfId ? { ...d, selected } : d)),
+    );
+  };
+
+  const handleRemovePdfSource = (sourcePdfId: string) => {
+    setDocs((prev) => {
+      const toRemove = prev.filter((d) => d.kind === 'PDF_PAGE' && d.sourcePdfId === sourcePdfId);
+      toRemove.forEach((target) => {
+        revokeUrl(target.originalUrl);
+        if (target.previewUrl !== target.originalUrl) revokeUrl(target.previewUrl);
+      });
+      const next = prev.filter((d) => !(d.kind === 'PDF_PAGE' && d.sourcePdfId === sourcePdfId));
+      if (toRemove.some((t) => t.id === selectedId)) {
+        setSelectedId(next[0]?.id || '');
+      }
+      return next;
+    });
+    setPdfSources((prev) => prev.filter((s) => s.id !== sourcePdfId));
+  };
+
+  const handleRotatePdfPage = async (docId: string, deltaDeg: -90 | 90) => {
+    const target = docs.find((d) => d.id === docId && d.kind === 'PDF_PAGE') as ScannedPdfPageItem | undefined;
+    if (!target) return;
+    const nextRot = ((((target.rotation + deltaDeg) % 360) + 360) % 360) as RotationDegrees;
+    try {
+      const rotated =
+        nextRot === 0
+          ? {
+              url: target.originalUrl,
+              width: Math.round(target.pageWidthPt),
+              height: Math.round(target.pageHeightPt),
+            }
+          : await buildRotatedThumbnailFromUrl(target.originalUrl, nextRot);
+      if (nextRot !== 0) trackUrl(rotated.url);
+      const swapped = nextRot === 90 || nextRot === 270;
+      setDocs((prev) =>
+        prev.map((d) => {
+          if (d.id !== docId || d.kind !== 'PDF_PAGE') return d;
+          return {
+            ...d,
+            rotation: nextRot,
+            previewUrl: rotated.url,
+            processedWidth: swapped ? Math.round(d.pageHeightPt) : Math.round(d.pageWidthPt),
+            processedHeight: swapped ? Math.round(d.pageWidthPt) : Math.round(d.pageHeightPt),
+          };
+        }),
+      );
+    } catch {
+      setErrorMsg('Could not rotate PDF page preview.');
+    }
+  };
+
   const handleRemoveDoc = (id: string) => {
     setDocs((prev) => {
       const target = prev.find((d) => d.id === id);
       if (target) {
         revokeUrl(target.originalUrl);
-        revokeUrl(target.previewUrl);
-        if (target.rotatedPreviewUrl !== target.previewUrl) revokeUrl(target.rotatedPreviewUrl);
+        if (target.previewUrl !== target.originalUrl) revokeUrl(target.previewUrl);
+        if (target.kind === 'IMAGE' && target.rotatedPreviewUrl !== target.previewUrl) {
+          revokeUrl(target.rotatedPreviewUrl);
+        }
       }
       const next = prev.filter((d) => d.id !== id);
+      if (target?.kind === 'PDF_PAGE') {
+        const stillHasPdf = next.some((d) => d.kind === 'PDF_PAGE' && d.sourcePdfId === target.sourcePdfId);
+        if (!stillHasPdf) {
+          setPdfSources((ps) => ps.filter((s) => s.id !== target.sourcePdfId));
+        }
+      }
       if (selectedId === id) setSelectedId(next[0]?.id || '');
       return next;
     });
   };
 
   const handleAutoScanAll = async () => {
-    if (docs.length === 0) return;
+    if (activeDocs.length === 0) return;
+    if (imageDocs.length === 0) {
+      setStatusMsg('All uploaded pages are PDFs — original vector quality is preserved automatically. Proceed to Preview & Download.');
+      setStep('PREVIEW');
+      return;
+    }
+
     setErrorMsg('');
-    setBusyText('Detecting document edges & 4 corners locally...');
+    setBusyText('Detecting document edges & 4 corners locally on uploaded images...');
     let manualCount = 0;
     let detectedCount = 0;
 
     try {
       const updated = await Promise.all(
         docs.map(async (item) => {
+          if (item.kind !== 'IMAGE' || !item.selected) return item;
           const det = await autoDetectDocumentOnImage(item.image, item.edit.rotation);
           const nextEdit = cloneEdit(item.edit);
           const prevSnapshot = cloneEdit(item.edit);
@@ -395,7 +652,6 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
             detectedCount++;
           } else {
             manualCount++;
-            // Leave crop safely at full image when confidence is low
             nextEdit.quad = det.quad;
           }
 
@@ -416,16 +672,17 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
       );
 
       setDocs(updated);
+      const pdfNote = pdfPageDocs.length > 0 ? ` (${pdfPageDocs.length} PDF page(s) kept lossless without re-rasterizing)` : '';
       if (manualCount > 0) {
         setStatusMsg(
-          `Auto Scan complete: ${detectedCount} detected cleanly, ${manualCount} flagged for Manual Crop (low confidence — original content safely preserved).`,
+          `Auto Scan complete: ${detectedCount} image(s) detected cleanly, ${manualCount} flagged for Manual Crop${pdfNote}.`,
         );
-        const firstLow = updated.find((d) => d.detection?.manualCropRequired);
+        const firstLow = updated.find((d) => d.kind === 'IMAGE' && d.detection?.manualCropRequired);
         if (firstLow) setSelectedId(firstLow.id);
         setStep('EDIT');
       } else {
         setStatusMsg(
-          `Auto Scan complete: all ${detectedCount} document(s) cropped & perspective-aligned locally with Magic mode. Review or adjust before generating A4 PDF.`,
+          `Auto Scan complete: all ${detectedCount} image(s) cropped & perspective-aligned locally with Magic mode${pdfNote}.`,
         );
         setStep('PREVIEW');
       }
@@ -442,7 +699,7 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
       mutator: (prevEdit: ScannerPageEditState) => ScannerPageEditState,
       options?: { pushUndo?: boolean; rotationChanged?: boolean },
     ) => {
-      const target = docs.find((d) => d.id === docId);
+      const target = docs.find((d): d is ScannedImageDocItem => d.id === docId && d.kind === 'IMAGE');
       if (!target) return;
       const pushUndo = options?.pushUndo ?? true;
       const nextEdit = mutator(cloneEdit(target.edit));
@@ -453,7 +710,7 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
 
       setDocs((prev) =>
         prev.map((d) => {
-          if (d.id !== docId) return d;
+          if (d.id !== docId || d.kind !== 'IMAGE') return d;
           return {
             ...d,
             edit: nextEdit,
@@ -472,14 +729,14 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
   );
 
   const handleUndo = async (docId: string) => {
-    const target = docs.find((d) => d.id === docId);
+    const target = docs.find((d): d is ScannedImageDocItem => d.id === docId && d.kind === 'IMAGE');
     if (!target || target.undoStack.length === 0) return;
     const prevEdit = target.undoStack[target.undoStack.length - 1];
     const rotationChanged = prevEdit.rotation !== target.edit.rotation;
     const rendered = await rerenderDocOutputs({ ...target, edit: prevEdit }, rotationChanged);
     setDocs((prev) =>
       prev.map((d) => {
-        if (d.id !== docId) return d;
+        if (d.id !== docId || d.kind !== 'IMAGE') return d;
         return {
           ...d,
           edit: prevEdit,
@@ -497,7 +754,7 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
   };
 
   const handleResetDoc = async (docId: string) => {
-    const target = docs.find((d) => d.id === docId);
+    const target = docs.find((d): d is ScannedImageDocItem => d.id === docId && d.kind === 'IMAGE');
     if (!target) return;
     const resetEdit: ScannerPageEditState = {
       rotation: 0,
@@ -517,11 +774,11 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
     setStatusMsg('Restored untouched original image framing and colors.');
   };
 
-  // Compute live One-Page A4 Layout Plan & Legibility Guard
+  // Compute live One-Page A4 Layout Plan & Legibility Guard (using active selected pages only)
   const onePageLayout: A4LayoutPlan = useMemo(
     () =>
       computeA4OnePageLayout(
-        docs.map((d) => ({
+        activeDocs.map((d) => ({
           width: d.processedWidth,
           height: d.processedHeight,
           isIdCardSide: d.isIdCardSide,
@@ -530,36 +787,54 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
           orientation,
           marginMm,
           spacingMm,
-          idCardFrontBackMode: idCardFrontBackMode && docs.length === 2,
+          idCardFrontBackMode:
+            idCardFrontBackMode &&
+            activeDocs.length === 2 &&
+            activeDocs.every((d) => d.kind === 'IMAGE'),
         },
       ),
-    [docs, orientation, marginMm, spacingMm, idCardFrontBackMode],
+    [activeDocs, orientation, marginMm, spacingMm, idCardFrontBackMode],
   );
 
-  // Compute exact multi-page sheet count (accounting for tagged Front/Back pairs)
-  const multiPageCount = useMemo(() => {
+  // Build logical multi-page A4 sheet descriptors (preserving tagged image Front/Back pairs)
+  const multiPageSheets = useMemo(() => {
+    const sheets: Array<{ items: ScannedDocItem[]; label: string }> = [];
     let i = 0;
-    let pages = 0;
-    while (i < docs.length) {
-      if (idCardFrontBackMode && docs[i + 1] && docs[i].isIdCardSide === 'FRONT' && docs[i + 1].isIdCardSide === 'BACK') {
-        pages++;
+    while (i < activeDocs.length) {
+      const cur = activeDocs[i];
+      const next = activeDocs[i + 1];
+      if (
+        idCardFrontBackMode &&
+        cur.kind === 'IMAGE' &&
+        next?.kind === 'IMAGE' &&
+        cur.isIdCardSide === 'FRONT' &&
+        next.isIdCardSide === 'BACK'
+      ) {
+        sheets.push({ items: [cur, next], label: `${cur.name} + ${next.name}` });
         i += 2;
       } else {
-        pages++;
-        i++;
+        sheets.push({ items: [cur], label: cur.name });
+        i += 1;
       }
     }
-    return pages;
-  }, [docs, idCardFrontBackMode]);
+    return sheets;
+  }, [activeDocs, idCardFrontBackMode]);
 
-  const activePrintPageCount = layoutMode === 'ONE_PAGE' ? (docs.length > 0 ? 1 : 0) : multiPageCount;
+  const multiPageCount = multiPageSheets.length;
+  const activePrintPageCount = layoutMode === 'ONE_PAGE' ? (activeDocs.length > 0 ? 1 : 0) : multiPageCount;
   const effectiveSheetsPerCopy =
     printMode === 'DUPLEX' ? Math.ceil(activePrintPageCount / 2) : activePrintPageCount;
   const estimatedBillPaise = effectiveSheetsPerCopy * copies * pricePerSheetPaise;
 
-  // Render live A4 sheet visual preview canvas whenever layout or docs change on PREVIEW / EXPORT steps
   useEffect(() => {
-    if ((step !== 'PREVIEW' && step !== 'EXPORT') || docs.length === 0) return;
+    if (activePreviewPageIndex >= multiPageSheets.length && multiPageSheets.length > 0) {
+      setActivePreviewPageIndex(multiPageSheets.length - 1);
+    }
+  }, [activePreviewPageIndex, multiPageSheets.length]);
+
+  // Render live A4 sheet visual preview canvas whenever layout or active pages change on PREVIEW / EXPORT steps
+  useEffect(() => {
+    if ((step !== 'PREVIEW' && step !== 'EXPORT') || activeDocs.length === 0) return;
     let cancelled = false;
 
     const renderA4Preview = async () => {
@@ -575,7 +850,6 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
       ctx.fillStyle = '#FFFFFF';
       ctx.fillRect(0, 0, cw, ch);
 
-      // Draw subtle margin guide
       if (marginMm > 0) {
         ctx.strokeStyle = '#E2E8F0';
         ctx.setLineDash([4, 4]);
@@ -591,7 +865,7 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
 
       if (layoutMode === 'ONE_PAGE') {
         for (const slot of onePageLayout.slots) {
-          const item = docs[slot.docIndex];
+          const item = activeDocs[slot.docIndex];
           if (!item) continue;
           const img = await new Promise<HTMLImageElement>((resolve, reject) => {
             const el = new Image();
@@ -614,9 +888,36 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
           }
         }
       } else {
-        // Show Page 1 of Multi-Page preview clearly
-        const first = docs[0];
-        if (first) {
+        const currentSheet = multiPageSheets[Math.min(activePreviewPageIndex, Math.max(0, multiPageSheets.length - 1))];
+        if (currentSheet && currentSheet.items.length === 2) {
+          const subLayout = computeA4OnePageLayout(
+            currentSheet.items.map((it) => ({
+              width: it.processedWidth,
+              height: it.processedHeight,
+              isIdCardSide: it.isIdCardSide,
+            })),
+            { orientation, marginMm, spacingMm, idCardFrontBackMode: true },
+          );
+          for (const slot of subLayout.slots) {
+            const item = currentSheet.items[slot.docIndex];
+            if (!item) continue;
+            const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+              const el = new Image();
+              el.onload = () => resolve(el);
+              el.onerror = reject;
+              el.src = item.previewUrl;
+            });
+            if (cancelled) return;
+            ctx.drawImage(
+              img,
+              slot.drawXMm * pxPerMm,
+              slot.drawYMm * pxPerMm,
+              slot.drawWMm * pxPerMm,
+              slot.drawHMm * pxPerMm,
+            );
+          }
+        } else if (currentSheet?.items[0]) {
+          const first = currentSheet.items[0];
           const img = await new Promise<HTMLImageElement>((resolve, reject) => {
             const el = new Image();
             el.onload = () => resolve(el);
@@ -656,61 +957,91 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
     return () => {
       cancelled = true;
     };
-  }, [step, docs, onePageLayout, layoutMode, marginMm]);
+  }, [step, activeDocs, multiPageSheets, activePreviewPageIndex, onePageLayout, layoutMode, marginMm, spacingMm, orientation]);
 
-  const buildHighResPreparedPages = async (): Promise<PreparedScanImage[]> => {
-    return docs.map((d) => {
-      const canvas = renderScannedDocumentToCanvas(d.image, d.edit, 1800);
-      return {
-        id: d.id,
-        name: d.name,
-        canvas,
-        width: canvas.width,
-        height: canvas.height,
-        isIdCardSide: d.isIdCardSide,
-      };
-    });
+  const buildCombinedItems = async (): Promise<{
+    items: CombinedA4Item[];
+    tempCanvases: HTMLCanvasElement[];
+  }> => {
+    const items: CombinedA4Item[] = [];
+    const tempCanvases: HTMLCanvasElement[] = [];
+
+    for (const d of activeDocs) {
+      if (d.kind === 'PDF_PAGE') {
+        items.push({
+          kind: 'PDF_PAGE',
+          id: d.id,
+          name: d.name,
+          sourcePdfId: d.sourcePdfId,
+          sourcePdfBytes: d.sourcePdfBytes,
+          sourcePageIndex: d.sourcePageNumber - 1,
+          width: d.pageWidthPt,
+          height: d.pageHeightPt,
+          rotation: d.rotation,
+          isIdCardSide: 'NONE',
+        });
+      } else {
+        const canvas = renderScannedDocumentToCanvas(d.image, d.edit, 1800);
+        tempCanvases.push(canvas);
+        items.push({
+          kind: 'IMAGE',
+          id: d.id,
+          name: d.name,
+          canvas,
+          width: canvas.width,
+          height: canvas.height,
+          isIdCardSide: d.isIdCardSide,
+        });
+      }
+    }
+
+    return { items, tempCanvases };
   };
 
-  const releasePrepared = (pages: PreparedScanImage[]) => {
-    pages.forEach((p) => {
-      p.canvas.width = 0;
-      p.canvas.height = 0;
+  const releaseCanvases = (canvases: HTMLCanvasElement[]) => {
+    canvases.forEach((c) => {
+      c.width = 0;
+      c.height = 0;
     });
   };
 
   const handleDownloadOnePagePdf = async () => {
-    if (docs.length === 0) return;
-    setBusyText('Generating print-ready One-Page A4 PDF (300 DPI)...');
+    if (activeDocs.length === 0) return;
+    setBusyText('Generating print-ready One-Page A4 PDF (preserving original PDF quality)...');
     setErrorMsg('');
-    const prepared = await buildHighResPreparedPages();
+    const { items, tempCanvases } = await buildCombinedItems();
     try {
-      const layout = computeA4OnePageLayout(
-        prepared.map((p) => ({ width: p.width, height: p.height, isIdCardSide: p.isIdCardSide })),
-        { orientation, marginMm, spacingMm, idCardFrontBackMode: idCardFrontBackMode && prepared.length === 2 },
-      );
-      const { pdfBytes } = await generateOnePageA4PdfBytes(prepared, layout);
+      const { pdfBytes, vectorPdfPagesEmbedded, imagesEmbedded } = await generateCombinedA4PdfBytes(items, {
+        layoutMode: 'ONE_PAGE',
+        orientation,
+        marginMm,
+        spacingMm,
+        pairIdCards: idCardFrontBackMode,
+      });
       const blob = new Blob([new Uint8Array(pdfBytes)], { type: 'application/pdf' });
       const url = URL.createObjectURL(blob);
       const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
       triggerDownload(url, `aviraj-whatsapp-scan-1page-a4-${stamp}.pdf`);
       setTimeout(() => URL.revokeObjectURL(url), 5000);
-      setStatusMsg('One-Page A4 PDF downloaded (NOT printed automatically).');
+      setStatusMsg(
+        `One-Page A4 PDF downloaded (${imagesEmbedded} image(s), ${vectorPdfPagesEmbedded} lossless PDF page(s) — NOT printed automatically).`,
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'PDF generation failed');
     } finally {
-      releasePrepared(prepared);
+      releaseCanvases(tempCanvases);
       setBusyText('');
     }
   };
 
   const handleDownloadMultiPagePdf = async () => {
-    if (docs.length === 0) return;
-    setBusyText('Generating print-ready Multi-Page A4 PDF...');
+    if (activeDocs.length === 0) return;
+    setBusyText('Combining pages into print-ready Multi-Page A4 PDF (original PDF quality preserved)...');
     setErrorMsg('');
-    const prepared = await buildHighResPreparedPages();
+    const { items, tempCanvases } = await buildCombinedItems();
     try {
-      const { pdfBytes, pageCount } = await generateMultiPageA4PdfBytes(prepared, {
+      const { pdfBytes, pageCount, vectorPdfPagesEmbedded, imagesEmbedded } = await generateCombinedA4PdfBytes(items, {
+        layoutMode: 'MULTI_PAGE',
         orientation,
         marginMm,
         spacingMm,
@@ -721,25 +1052,33 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
       const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
       triggerDownload(url, `aviraj-whatsapp-scan-${pageCount}pages-a4-${stamp}.pdf`);
       setTimeout(() => URL.revokeObjectURL(url), 5000);
-      setStatusMsg(`Multi-Page A4 PDF (${pageCount} pages) downloaded (NOT printed automatically).`);
+      setStatusMsg(
+        `Multi-Page A4 PDF (${pageCount} page${pageCount > 1 ? 's' : ''}: ${imagesEmbedded} image(s), ${vectorPdfPagesEmbedded} lossless PDF page(s)) downloaded (NOT printed automatically).`,
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Multi-page PDF generation failed');
     } finally {
-      releasePrepared(prepared);
+      releaseCanvases(tempCanvases);
       setBusyText('');
     }
   };
 
   const handleDownloadAllJpgZip = async () => {
-    if (docs.length === 0) return;
+    if (imageDocs.length === 0) {
+      setErrorMsg('No scanned images available for JPG ZIP export. Use Download PDF to preserve original PDF quality.');
+      return;
+    }
     setBusyText('Packaging all scanned 300 DPI JPGs into ZIP...');
     setErrorMsg('');
-    const prepared = await buildHighResPreparedPages();
+    const tempCanvases: HTMLCanvasElement[] = [];
     try {
       const entries: Array<{ filename: string; bytes: Uint8Array }> = [];
-      for (let i = 0; i < prepared.length; i++) {
-        const bytes = await exportScannedJpgBytes300Dpi(prepared[i].canvas, 0.96);
-        const base = prepared[i].name.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
+      for (let i = 0; i < imageDocs.length; i++) {
+        const d = imageDocs[i];
+        const canvas = renderScannedDocumentToCanvas(d.image, d.edit, 1800);
+        tempCanvases.push(canvas);
+        const bytes = await exportScannedJpgBytes300Dpi(canvas, 0.96);
+        const base = d.name.replace(/\.[^.]+$/, '').replace(/[^a-zA-Z0-9_-]+/g, '_');
         entries.push({ filename: `${String(i + 1).padStart(2, '0')}_${base}_scan_300dpi.jpg`, bytes });
       }
       const zipBytes = createStoredZipBytes(entries);
@@ -748,16 +1087,18 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
       const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
       triggerDownload(url, `aviraj-whatsapp-scans-300dpi-${stamp}.zip`);
       setTimeout(() => URL.revokeObjectURL(url), 5000);
-      setStatusMsg(`Downloaded ZIP with ${entries.length} high-quality 300 DPI JPG image(s).`);
+      setStatusMsg(
+        `Downloaded ZIP with ${entries.length} high-quality 300 DPI JPG image(s)${pdfPageDocs.length > 0 ? ' (PDF pages remain lossless inside Download PDF).' : '.'}`,
+      );
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'ZIP export failed');
     } finally {
-      releasePrepared(prepared);
+      releaseCanvases(tempCanvases);
       setBusyText('');
     }
   };
 
-  const handleDownloadSingleJpg = async (item: ScannedDocItem, idx: number) => {
+  const handleDownloadSingleJpg = async (item: ScannedImageDocItem, idx: number) => {
     setBusyText(`Exporting ${item.name} (300 DPI JPG)...`);
     const canvas = renderScannedDocumentToCanvas(item.image, item.edit, 1800);
     try {
@@ -775,34 +1116,25 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
     }
   };
 
-  // Build selected A4 PDF and either submit as Customer Order (mandatory payment + admin auth)
-  // OR dispatch via Admin-only authorized Brother DCP-B7640DWB A4 endpoint.
+  // Build selected A4 PDF (lossless vector PDF pages + 300 DPI scanned images) and submit via existing workflow
   const handlePrintAction = async () => {
-    if (docs.length === 0) return;
+    if (activeDocs.length === 0) return;
     setErrorMsg('');
     setBusyText(
       isAdmin
         ? `Preparing authorized A4 PDF for ${brotherPrinterName}...`
         : 'Submitting print-ready A4 PDF to AVIRAJ Counter (Payment & Admin verification required)...',
     );
-    const prepared = await buildHighResPreparedPages();
+    const { items, tempCanvases } = await buildCombinedItems();
 
     try {
-      const built =
-        layoutMode === 'ONE_PAGE'
-          ? await generateOnePageA4PdfBytes(
-              prepared,
-              computeA4OnePageLayout(
-                prepared.map((p) => ({ width: p.width, height: p.height, isIdCardSide: p.isIdCardSide })),
-                { orientation, marginMm, spacingMm, idCardFrontBackMode: idCardFrontBackMode && prepared.length === 2 },
-              ),
-            )
-          : await generateMultiPageA4PdfBytes(prepared, {
-              orientation,
-              marginMm,
-              spacingMm,
-              pairIdCards: idCardFrontBackMode,
-            });
+      const built = await generateCombinedA4PdfBytes(items, {
+        layoutMode,
+        orientation,
+        marginMm,
+        spacingMm,
+        pairIdCards: idCardFrontBackMode,
+      });
 
       const pdfFile = new File(
         [new Uint8Array(built.pdfBytes)],
@@ -841,7 +1173,7 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
             {
               kind: 'SINGLE',
               docCategory: 'GENERAL',
-              displayName: `WhatsApp Scan (${built.pageCount} A4 page${built.pageCount > 1 ? 's' : ''})`,
+              displayName: `WhatsApp Docs (${built.pageCount} A4 page${built.pageCount > 1 ? 's' : ''})`,
               fileField: 'doc_0',
             },
           ]),
@@ -865,7 +1197,7 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Unable to submit A4 PDF for printing');
     } finally {
-      releasePrepared(prepared);
+      releaseCanvases(tempCanvases);
       setBusyText('');
     }
   };
@@ -882,7 +1214,7 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
             WhatsApp Document Scanner &amp; One-Page A4 PDF Studio
           </h1>
           <p className="text-xs sm:text-sm text-slate-600">
-            WhatsApp से डाउनलोड की गई फ़ोटो को ऑटो-क्रॉप, सीधा और साफ़ कर एक पेज (या मल्टी-पेज) A4 PDF बनाएँ · {formatRupees(pricePerSheetPaise)} प्रति A4 शीट
+            WhatsApp से डाउनलोड की गई फ़ोटो या PDF को क्रॉप, व्यवस्थित और कम्बाइन कर प्रिंट-रेडी A4 PDF बनाएँ · {formatRupees(pricePerSheetPaise)} प्रति A4 शीट
           </p>
         </div>
 
@@ -898,7 +1230,7 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
       <div className="bg-white border border-slate-200 rounded-xl p-2 flex items-center gap-1 overflow-x-auto">
         {STEPS.map((s) => {
           const active = step === s.id;
-          const disabled = s.id !== 'UPLOAD' && docs.length === 0;
+          const disabled = s.id !== 'UPLOAD' && activeDocs.length === 0;
           return (
             <button
               key={s.id}
@@ -959,19 +1291,22 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
           >
             <Upload className="w-10 h-10 text-saffron mb-3" />
             <p className="text-base font-bold text-royalblue">
-              Upload WhatsApp Images (JPG, JPEG, PNG)
+              Upload WhatsApp Images &amp; PDF Documents
             </p>
             <p className="text-xs sm:text-sm text-slate-500 mt-1 max-w-md">
-              Drag &amp; drop multiple photos here or tap to pick from your mobile gallery. Original files stay completely preserved.
+              Select multiple WhatsApp photos or PDF documents from your mobile gallery or file manager.
+            </p>
+            <p className="text-[11px] font-mono text-slate-400 mt-1">
+              Supported: JPG, JPEG, PNG (max 15 MB) · PDF (max 25 MB, original quality preserved)
             </p>
             <span className="mt-4 inline-flex items-center gap-2 bg-royalblue hover:bg-royalblue-dark text-white text-xs sm:text-sm font-bold px-5 py-2.5 rounded-lg">
               <FileImage className="w-4 h-4" />
-              Select WhatsApp Images
+              Select WhatsApp Images / PDF
             </span>
             <input
               type="file"
               multiple
-              accept="image/jpeg,image/png,.jpg,.jpeg,.png"
+              accept=".jpg,.jpeg,.png,.pdf,image/jpeg,image/png,application/pdf"
               className="hidden"
               onChange={(e) => {
                 if (e.target.files) void handleUploadFiles(Array.from(e.target.files));
@@ -980,25 +1315,149 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
             />
           </label>
 
+          {/* Uploaded PDF Page Selector (supports multi-page & multiple PDFs) */}
+          {pdfSources.length > 0 && (
+            <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-sm sm:text-base font-bold text-royalblue flex items-center gap-2">
+                    <FileText className="w-4 h-4 text-saffron" />
+                    PDF Page Selection ({pdfSources.length} PDF{pdfSources.length > 1 ? 's' : ''})
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    Select required pages from each PDF. Unchecked pages will be excluded from the combined A4 PDF and billing. Original PDF quality is preserved.
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-4">
+                {pdfSources.map((src) => {
+                  const pages = docs.filter(
+                    (d): d is ScannedPdfPageItem => d.kind === 'PDF_PAGE' && d.sourcePdfId === src.id,
+                  );
+                  const selectedCount = pages.filter((p) => p.selected).length;
+                  return (
+                    <div key={src.id} className="border border-slate-200 rounded-lg p-3.5 bg-slate-50/50 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <p className="text-xs sm:text-sm font-bold text-slate-900 truncate">{src.name}</p>
+                          <p className="text-[11px] font-mono text-slate-500">
+                            {formatBytes(src.file.size)} · {selectedCount}/{pages.length} page{pages.length > 1 ? 's' : ''} selected · Lossless Vector PDF
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                          <button
+                            type="button"
+                            onClick={() => handleSetAllPagesForPdf(src.id, true)}
+                            className="px-2.5 py-1 rounded border border-royalblue/40 bg-white text-royalblue font-semibold hover:bg-blue-50 cursor-pointer"
+                          >
+                            Select All
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleSetAllPagesForPdf(src.id, false)}
+                            className="px-2.5 py-1 rounded border border-slate-300 bg-white text-slate-700 font-semibold hover:bg-slate-100 cursor-pointer"
+                          >
+                            Clear
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRemovePdfSource(src.id)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-red-200 bg-white text-red-700 font-semibold hover:bg-red-50 cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                            Remove PDF
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-2.5">
+                        {pages.map((pg) => (
+                          <div
+                            key={pg.id}
+                            className={`rounded-lg border p-1.5 text-center transition-colors ${
+                              pg.selected
+                                ? 'border-royalblue bg-blue-50/60'
+                                : 'border-slate-200 bg-white opacity-60'
+                            }`}
+                          >
+                            <label className="block cursor-pointer space-y-1">
+                              <div className="aspect-[3/4] bg-white border border-slate-200 rounded overflow-hidden flex items-center justify-center relative">
+                                <img
+                                  src={pg.previewUrl}
+                                  alt={pg.name}
+                                  className="max-w-full max-h-full object-contain"
+                                />
+                                <input
+                                  type="checkbox"
+                                  checked={pg.selected}
+                                  onChange={() => handleTogglePdfPageSelected(pg.id)}
+                                  className="absolute top-1 left-1 w-4 h-4 accent-royalblue cursor-pointer"
+                                />
+                              </div>
+                              <span className="block text-[11px] font-mono font-semibold text-slate-700">
+                                Page {pg.sourcePageNumber}
+                              </span>
+                            </label>
+                            <div className="flex items-center justify-center gap-1 mt-1">
+                              <button
+                                type="button"
+                                aria-label={`Rotate ${pg.name} left`}
+                                onClick={() => void handleRotatePdfPage(pg.id, -90)}
+                                className="p-1 rounded border border-slate-200 bg-white hover:bg-slate-100 cursor-pointer"
+                              >
+                                <RotateCcw className="w-3 h-3 text-slate-600" />
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Rotate ${pg.name} right`}
+                                onClick={() => void handleRotatePdfPage(pg.id, 90)}
+                                className="p-1 rounded border border-slate-200 bg-white hover:bg-slate-100 cursor-pointer"
+                              >
+                                <RotateCw className="w-3 h-3 text-slate-600" />
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {docs.length > 0 && (
             <div className="bg-white border border-slate-200 rounded-xl p-5 space-y-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <h2 className="text-sm sm:text-base font-bold text-royalblue">
-                  Uploaded Images ({docs.length}) — Drag Order / Tag ID Front-Back
+                  Combined Queue ({activeDocs.length} Selected / {docs.length} Total) — Set Page Order
                 </h2>
                 <div className="flex flex-wrap items-center gap-2">
+                  {imageDocs.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => void handleAutoScanAll()}
+                      className="inline-flex items-center gap-1.5 bg-saffron hover:bg-saffron-dark text-white text-xs sm:text-sm font-bold px-4 py-2 rounded-lg cursor-pointer"
+                    >
+                      <ScanLine className="w-4 h-4" />
+                      Auto Scan All Photos ({imageDocs.length})
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => void handleAutoScanAll()}
-                    className="inline-flex items-center gap-1.5 bg-saffron hover:bg-saffron-dark text-white text-xs sm:text-sm font-bold px-4 py-2 rounded-lg cursor-pointer"
+                    disabled={activeDocs.length === 0}
+                    onClick={() => setStep('PREVIEW')}
+                    className="inline-flex items-center gap-1.5 bg-royalblue hover:bg-royalblue-dark disabled:opacity-40 text-white text-xs font-bold px-4 py-2 rounded-lg cursor-pointer"
                   >
-                    <ScanLine className="w-4 h-4" />
-                    Auto Scan All Documents
+                    <Eye className="w-3.5 h-3.5" />
+                    Preview A4 ({activeDocs.length})
                   </button>
                   <button
                     type="button"
+                    disabled={activeDocs.length === 0}
                     onClick={() => setStep('SCAN')}
-                    className="inline-flex items-center gap-1.5 border border-royalblue text-royalblue hover:bg-blue-50 text-xs font-semibold px-3.5 py-2 rounded-lg cursor-pointer"
+                    className="inline-flex items-center gap-1.5 border border-royalblue text-royalblue hover:bg-blue-50 disabled:opacity-40 text-xs font-semibold px-3.5 py-2 rounded-lg cursor-pointer"
                   >
                     Next: Scan
                     <ArrowRight className="w-3.5 h-3.5" />
@@ -1008,33 +1467,56 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
 
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                 {docs.map((item, idx) => (
-                  <div key={item.id} className="border border-slate-200 rounded-lg p-3 space-y-2.5 bg-slate-50/60">
+                  <div
+                    key={item.id}
+                    className={`border rounded-lg p-3 space-y-2.5 ${
+                      item.selected ? 'border-slate-200 bg-slate-50/60' : 'border-slate-200 bg-slate-100/70 opacity-65'
+                    }`}
+                  >
                     <div className="flex items-start gap-3">
                       <img
-                        src={item.originalUrl}
+                        src={item.previewUrl}
                         alt={item.name}
-                        className="w-16 h-20 object-cover rounded border border-slate-300 bg-white shrink-0"
+                        className="w-16 h-20 object-contain rounded border border-slate-300 bg-white shrink-0"
                       />
                       <div className="min-w-0 flex-1 space-y-1">
                         <p className="text-xs font-bold text-slate-900 truncate">
                           {idx + 1}. {item.name}
                         </p>
                         <p className="text-[11px] font-mono text-slate-500">
-                          {formatBytes(item.file.size)} · Original preserved
+                          {item.kind === 'PDF_PAGE'
+                            ? `PDF Page ${item.sourcePageNumber}/${item.sourcePageCount} · ${item.selected ? 'Included' : 'Skipped'}`
+                            : `${formatBytes(item.file.size)} · Original preserved`}
                         </p>
-                        <select
-                          value={item.isIdCardSide}
-                          onChange={(e) => {
-                            const val = e.target.value as 'NONE' | 'FRONT' | 'BACK';
-                            setDocs((prev) => prev.map((d) => (d.id === item.id ? { ...d, isIdCardSide: val } : d)));
-                            if (val !== 'NONE') setIdCardFrontBackMode(true);
-                          }}
-                          className="text-[11px] border border-slate-300 rounded px-1.5 py-1 bg-white text-slate-700"
-                        >
-                          <option value="NONE">Regular Document</option>
-                          <option value="FRONT">ID Card Front</option>
-                          <option value="BACK">ID Card Back</option>
-                        </select>
+                        {item.kind === 'IMAGE' ? (
+                          <select
+                            value={item.isIdCardSide}
+                            onChange={(e) => {
+                              const val = e.target.value as 'NONE' | 'FRONT' | 'BACK';
+                              setDocs((prev) =>
+                                prev.map((d) =>
+                                  d.id === item.id && d.kind === 'IMAGE' ? { ...d, isIdCardSide: val } : d,
+                                ),
+                              );
+                              if (val !== 'NONE') setIdCardFrontBackMode(true);
+                            }}
+                            className="text-[11px] border border-slate-300 rounded px-1.5 py-1 bg-white text-slate-700"
+                          >
+                            <option value="NONE">Regular Document</option>
+                            <option value="FRONT">ID Card Front</option>
+                            <option value="BACK">ID Card Back</option>
+                          </select>
+                        ) : (
+                          <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-royalblue cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={item.selected}
+                              onChange={() => handleTogglePdfPageSelected(item.id)}
+                              className="accent-royalblue"
+                            />
+                            Include in A4 PDF
+                          </label>
+                        )}
                       </div>
                     </div>
 
@@ -1058,19 +1540,41 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
                         >
                           <ArrowDown className="w-3 h-3" />
                         </button>
+                        {item.kind === 'PDF_PAGE' && (
+                          <>
+                            <button
+                              type="button"
+                              aria-label="Rotate left"
+                              onClick={() => void handleRotatePdfPage(item.id, -90)}
+                              className="p-1.5 rounded border border-slate-300 bg-white hover:bg-slate-100 cursor-pointer"
+                            >
+                              <RotateCcw className="w-3 h-3" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="Rotate right"
+                              onClick={() => void handleRotatePdfPage(item.id, 90)}
+                              className="p-1.5 rounded border border-slate-300 bg-white hover:bg-slate-100 cursor-pointer"
+                            >
+                              <RotateCw className="w-3 h-3" />
+                            </button>
+                          </>
+                        )}
                       </div>
 
                       <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedId(item.id);
-                            setStep('EDIT');
-                          }}
-                          className="text-[11px] font-semibold text-royalblue hover:underline cursor-pointer"
-                        >
-                          Edit
-                        </button>
+                        {item.kind === 'IMAGE' && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedId(item.id);
+                              setStep('EDIT');
+                            }}
+                            className="text-[11px] font-semibold text-royalblue hover:underline cursor-pointer"
+                          >
+                            Edit
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => handleRemoveDoc(item.id)}
@@ -1108,12 +1612,12 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
               className="inline-flex items-center gap-2 bg-saffron hover:bg-saffron-dark disabled:opacity-50 text-white text-sm font-bold px-5 py-2.5 rounded-lg cursor-pointer"
             >
               <ScanLine className="w-4 h-4" />
-              AUTO SCAN ALL ({docs.length})
+              {imageDocs.length > 0 ? `AUTO SCAN PHOTOS (${imageDocs.length})` : 'CONTINUE TO PREVIEW'}
             </button>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            {docs.map((item, idx) => (
+            {activeDocs.map((item, idx) => (
               <div key={item.id} className="border border-slate-200 rounded-lg p-3 space-y-2.5">
                 <div className="aspect-[3/4] bg-slate-100 rounded overflow-hidden border border-slate-200 flex items-center justify-center">
                   <img src={item.previewUrl} alt={item.name} className="max-w-full max-h-full object-contain" />
@@ -1122,33 +1626,72 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
                   <span className="font-bold text-slate-800 truncate">
                     {idx + 1}. {item.name}
                   </span>
-                  <span className="font-mono text-[11px] text-slate-500">{item.edit.filterMode}</span>
+                  <span className="font-mono text-[11px] text-slate-500">
+                    {item.kind === 'PDF_PAGE' ? 'PDF VECTOR' : item.edit.filterMode}
+                  </span>
                 </div>
-                {item.detection ? (
-                  item.detection.manualCropRequired ? (
-                    <div className="text-[11px] bg-amber-50 border border-amber-300 text-amber-900 rounded px-2.5 py-1.5 flex items-start gap-1.5">
-                      <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-700" />
-                      <span>Manual Crop Requested ({item.detection.confidenceScore}%)</span>
+                {item.kind === 'PDF_PAGE' ? (
+                  <>
+                    <div className="text-[11px] bg-blue-50 border border-blue-200 text-royalblue rounded px-2.5 py-1.5 flex items-center gap-1.5">
+                      <FileText className="w-3.5 h-3.5 shrink-0" />
+                      <span>Original PDF vector quality preserved</span>
                     </div>
-                  ) : (
-                    <div className="text-[11px] bg-emerald-50 border border-emerald-200 text-emerald-800 rounded px-2.5 py-1.5 flex items-center gap-1.5">
-                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                      <span>Detected cleanly ({item.detection.confidenceScore}%)</span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => void handleRotatePdfPage(item.id, -90)}
+                        className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 text-xs font-semibold text-slate-700 border border-slate-300 rounded hover:bg-slate-50 cursor-pointer"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        Left
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleRotatePdfPage(item.id, 90)}
+                        className="flex-1 inline-flex items-center justify-center gap-1 py-1.5 text-xs font-semibold text-slate-700 border border-slate-300 rounded hover:bg-slate-50 cursor-pointer"
+                      >
+                        <RotateCw className="w-3 h-3" />
+                        Right
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveDoc(item.id)}
+                        aria-label={`Remove ${item.name}`}
+                        className="p-1.5 text-red-600 border border-red-200 rounded hover:bg-red-50 cursor-pointer"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
                     </div>
-                  )
+                  </>
                 ) : (
-                  <p className="text-[11px] text-slate-400">Not scanned yet</p>
+                  <>
+                    {item.detection ? (
+                      item.detection.manualCropRequired ? (
+                        <div className="text-[11px] bg-amber-50 border border-amber-300 text-amber-900 rounded px-2.5 py-1.5 flex items-start gap-1.5">
+                          <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-amber-700" />
+                          <span>Manual Crop Requested ({item.detection.confidenceScore}%)</span>
+                        </div>
+                      ) : (
+                        <div className="text-[11px] bg-emerald-50 border border-emerald-200 text-emerald-800 rounded px-2.5 py-1.5 flex items-center gap-1.5">
+                          <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                          <span>Detected cleanly ({item.detection.confidenceScore}%)</span>
+                        </div>
+                      )
+                    ) : (
+                      <p className="text-[11px] text-slate-400">Not scanned yet</p>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedId(item.id);
+                        setStep('EDIT');
+                      }}
+                      className="w-full py-1.5 text-xs font-semibold text-royalblue border border-royalblue/40 rounded hover:bg-blue-50 cursor-pointer"
+                    >
+                      Open Manual Crop &amp; Adjust
+                    </button>
+                  </>
                 )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedId(item.id);
-                    setStep('EDIT');
-                  }}
-                  className="w-full py-1.5 text-xs font-semibold text-royalblue border border-royalblue/40 rounded hover:bg-blue-50 cursor-pointer"
-                >
-                  Open Manual Crop &amp; Adjust
-                </button>
               </div>
             ))}
           </div>
@@ -1179,7 +1722,7 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
         <div className="space-y-4">
           {/* Thumbnail selector strip */}
           <div className="bg-white border border-slate-200 rounded-xl p-3 flex items-center gap-2 overflow-x-auto">
-            {docs.map((item, idx) => (
+            {activeDocs.map((item, idx) => (
               <button
                 key={item.id}
                 type="button"
@@ -1190,13 +1733,71 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
                     : 'border-slate-200 text-slate-600 hover:bg-slate-50'
                 }`}
               >
-                <img src={item.previewUrl} alt="" className="w-7 h-9 object-cover rounded border border-slate-300" />
+                <img src={item.previewUrl} alt="" className="w-7 h-9 object-contain rounded border border-slate-300 bg-white" />
                 <span className="max-w-[100px] truncate">{idx + 1}. {item.name}</span>
-                {item.detection?.manualCropRequired && <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />}
+                {item.kind === 'IMAGE' && item.detection?.manualCropRequired && (
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                )}
               </button>
             ))}
           </div>
 
+          {selectedDoc.kind === 'PDF_PAGE' ? (
+            <div className="bg-white border border-slate-200 rounded-xl p-5 sm:p-6 space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
+                <div>
+                  <h2 className="text-base font-bold text-royalblue flex items-center gap-2">
+                    <FileText className="w-4 h-4 text-saffron" />
+                    {selectedDoc.name}
+                  </h2>
+                  <p className="text-xs text-slate-600 mt-0.5">
+                    Original vector PDF page ({Math.round(selectedDoc.pageWidthPt)}×{Math.round(selectedDoc.pageHeightPt)} pt, rotation {selectedDoc.rotation}°). Not converted to a low-quality image.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => void handleRotatePdfPage(selectedDoc.id, -90)}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 bg-white border border-slate-300 rounded font-medium hover:bg-slate-100 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    Rotate Left
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleRotatePdfPage(selectedDoc.id, 90)}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 bg-white border border-slate-300 rounded font-medium hover:bg-slate-100 cursor-pointer"
+                  >
+                    <RotateCw className="w-3.5 h-3.5" />
+                    Rotate Right
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveDoc(selectedDoc.id)}
+                    className="inline-flex items-center gap-1 px-3 py-1.5 bg-white border border-red-200 text-red-700 rounded font-medium hover:bg-red-50 cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    Remove Page
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setStep('PREVIEW')}
+                    className="inline-flex items-center gap-1.5 px-4 py-1.5 bg-saffron hover:bg-saffron-dark text-white rounded font-bold cursor-pointer"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    Preview A4 Layout
+                  </button>
+                </div>
+              </div>
+              <div className="bg-slate-100 border border-slate-200 rounded-xl p-4 flex justify-center max-h-[60vh] overflow-auto">
+                <img
+                  src={selectedDoc.previewUrl}
+                  alt={selectedDoc.name}
+                  className="max-w-full max-h-[55vh] object-contain bg-white border border-slate-300 shadow-sm"
+                />
+              </div>
+            </div>
+          ) : (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
             {/* Left 8 cols: 4-corner manual crop stage */}
             <div className="lg:col-span-8 bg-white border border-slate-200 rounded-xl p-4 sm:p-5 space-y-4">
@@ -1465,6 +2066,7 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
               </button>
             </div>
           </div>
+          )}
         </div>
       )}
 
@@ -1581,10 +2183,14 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
             </label>
 
             <div className="bg-blue-50/70 border border-blue-200 rounded-lg p-3 space-y-1 font-mono text-[11px] text-royalblue">
-              <div>Documents: <strong>{docs.length}</strong></div>
+              <div>Selected Pages/Images: <strong>{activeDocs.length}</strong> ({imageDocs.length} image, {pdfPageDocs.length} PDF)</div>
               <div>
                 Output A4 Pages:{' '}
-                <strong>{layoutMode === 'ONE_PAGE' ? 1 : multiPageCount}</strong> ({orientation})
+                <strong>{activePrintPageCount}</strong> ({orientation})
+              </div>
+              <div>
+                Est. Print Charge ({formatRupees(pricePerSheetPaise)}/sheet):{' '}
+                <strong>{formatRupees(estimatedBillPaise)}</strong>
               </div>
               {layoutMode === 'ONE_PAGE' && (
                 <div>Grid: <strong>{onePageLayout.cols} × {onePageLayout.rows}</strong></div>
@@ -1615,7 +2221,7 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
               <h3 className="text-sm sm:text-base font-bold text-royalblue">
                 {layoutMode === 'ONE_PAGE'
                   ? `One-Page A4 Preview (${orientation})`
-                  : `Multi-Page A4 Preview (Page 1 of ${multiPageCount})`}
+                  : `Multi-Page A4 Preview (Page ${Math.min(activePreviewPageIndex + 1, Math.max(1, multiPageCount))} of ${multiPageCount})`}
               </h3>
               <span className="text-xs font-mono text-slate-500">
                 {onePageLayout.pageWidthMm} × {onePageLayout.pageHeightMm} mm (Strict A4)
@@ -1629,7 +2235,7 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
               >
                 <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
                 <div className="space-y-1">
-                  <p className="font-bold">Readability Warning — Too Many Images on One Page</p>
+                  <p className="font-bold">Readability Warning — Too Many Pages on One Sheet</p>
                   <p>{onePageLayout.warningMessage}</p>
                   <button
                     type="button"
@@ -1652,6 +2258,118 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
               ) : (
                 <div className="py-16 text-xs text-slate-500">Rendering A4 preview...</div>
               )}
+            </div>
+
+            {/* All PDF pages & images strip with rotate, reorder, and remove controls */}
+            <div className="space-y-2 border-t border-slate-200 pt-3">
+              <p className="text-xs font-bold text-slate-700">
+                All Included Pages ({activeDocs.length}) — Tap to Preview, Rotate, Reorder, or Remove
+              </p>
+              <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-2.5">
+                {activeDocs.map((item, activeIdx) => {
+                  const rawIdx = docs.findIndex((d) => d.id === item.id);
+                  const sheetIdx = multiPageSheets.findIndex((sh) => sh.items.some((x) => x.id === item.id));
+                  const isActivePreview = layoutMode === 'MULTI_PAGE' && sheetIdx === activePreviewPageIndex;
+                  return (
+                    <div
+                      key={item.id}
+                      className={`rounded-lg border p-2 space-y-1.5 text-[11px] ${
+                        isActivePreview ? 'border-royalblue bg-blue-50/70' : 'border-slate-200 bg-slate-50'
+                      }`}
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (layoutMode === 'MULTI_PAGE' && sheetIdx >= 0) {
+                            setActivePreviewPageIndex(sheetIdx);
+                          }
+                        }}
+                        className="w-full aspect-[3/4] bg-white border border-slate-200 rounded overflow-hidden flex items-center justify-center cursor-pointer"
+                      >
+                        <img src={item.previewUrl} alt={item.name} className="max-w-full max-h-full object-contain" />
+                      </button>
+                      <p className="font-semibold text-slate-800 truncate">
+                        {activeIdx + 1}. {item.name}
+                      </p>
+                      <p className="font-mono text-[10px] text-slate-500">
+                        {item.kind === 'PDF_PAGE' ? `Vector PDF · ${item.rotation}°` : `Image · ${item.edit.rotation}°`}
+                      </p>
+                      <div className="flex items-center justify-between gap-1">
+                        <div className="flex items-center gap-0.5">
+                          <button
+                            type="button"
+                            disabled={rawIdx <= 0}
+                            aria-label="Move earlier"
+                            onClick={() => handleMoveActiveDoc(item.id, -1)}
+                            className="p-1 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                          >
+                            <ArrowLeft className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={rawIdx === docs.length - 1}
+                            aria-label="Move later"
+                            onClick={() => handleMoveActiveDoc(item.id, 1)}
+                            className="p-1 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-40 cursor-pointer"
+                          >
+                            <ArrowRight className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label="Rotate left"
+                            onClick={() => {
+                              if (item.kind === 'PDF_PAGE') {
+                                void handleRotatePdfPage(item.id, -90);
+                              } else {
+                                void applyEditMutation(
+                                  item.id,
+                                  (prev) => ({
+                                    ...prev,
+                                    rotation: ((((prev.rotation - 90) % 360) + 360) % 360) as RotationDegrees,
+                                  }),
+                                  { rotationChanged: true },
+                                );
+                              }
+                            }}
+                            className="p-1 rounded border border-slate-300 bg-white hover:bg-slate-100 cursor-pointer"
+                          >
+                            <RotateCcw className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label="Rotate right"
+                            onClick={() => {
+                              if (item.kind === 'PDF_PAGE') {
+                                void handleRotatePdfPage(item.id, 90);
+                              } else {
+                                void applyEditMutation(
+                                  item.id,
+                                  (prev) => ({
+                                    ...prev,
+                                    rotation: (((prev.rotation + 90) % 360) as RotationDegrees),
+                                  }),
+                                  { rotationChanged: true },
+                                );
+                              }
+                            }}
+                            className="p-1 rounded border border-slate-300 bg-white hover:bg-slate-100 cursor-pointer"
+                          >
+                            <RotateCw className="w-3 h-3" />
+                          </button>
+                        </div>
+                        <button
+                          type="button"
+                          aria-label={`Remove ${item.name}`}
+                          onClick={() => handleRemoveDoc(item.id)}
+                          className="p-1 text-red-600 hover:bg-red-50 rounded cursor-pointer"
+                        >
+                          <Trash2 className="w-3 h-3" />
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
           </div>
         </div>
@@ -1694,44 +2412,55 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
 
               <button
                 type="button"
-                disabled={Boolean(busyText)}
+                disabled={Boolean(busyText) || imageDocs.length === 0}
                 onClick={() => void handleDownloadAllJpgZip()}
                 className="sm:col-span-2 inline-flex items-center justify-center gap-2 bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs sm:text-sm font-bold px-4 py-3 rounded-lg cursor-pointer"
               >
                 <FileArchive className="w-4 h-4" />
-                DOWNLOAD ALL JPG (ZIP · {docs.length} High-Quality 300 DPI Images)
+                DOWNLOAD ALL JPG (ZIP · {imageDocs.length} High-Quality 300 DPI Images)
               </button>
             </div>
 
-            <div className="border-t border-slate-200 pt-4 space-y-2.5">
-              <h3 className="text-xs font-bold text-slate-700 uppercase tracking-wide">
-                Download Individual JPG
-              </h3>
-              <div className="divide-y divide-slate-200 border border-slate-200 rounded-lg overflow-hidden">
-                {docs.map((item, idx) => (
-                  <div key={item.id} className="flex items-center justify-between gap-3 px-3 py-2 bg-slate-50/50 text-xs">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <img src={item.previewUrl} alt="" className="w-8 h-10 object-cover rounded border border-slate-300 bg-white" />
-                      <div className="min-w-0">
-                        <p className="font-semibold text-slate-800 truncate">{idx + 1}. {item.name}</p>
-                        <p className="text-[10px] font-mono text-slate-500">
-                          {item.edit.filterMode} · {item.processedWidth}×{item.processedHeight} px
-                        </p>
+            {imageDocs.length > 0 && (
+              <div className="border-t border-slate-200 pt-4 space-y-2.5">
+                <h3 className="text-xs font-bold text-slate-700 uppercase tracking-wide">
+                  Download Individual JPG (Images Only)
+                </h3>
+                <div className="divide-y divide-slate-200 border border-slate-200 rounded-lg overflow-hidden">
+                  {imageDocs.map((item, idx) => (
+                    <div key={item.id} className="flex items-center justify-between gap-3 px-3 py-2 bg-slate-50/50 text-xs">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <img src={item.previewUrl} alt="" className="w-8 h-10 object-cover rounded border border-slate-300 bg-white" />
+                        <div className="min-w-0">
+                          <p className="font-semibold text-slate-800 truncate">{idx + 1}. {item.name}</p>
+                          <p className="text-[10px] font-mono text-slate-500">
+                            {item.edit.filterMode} · {item.processedWidth}×{item.processedHeight} px
+                          </p>
+                        </div>
                       </div>
+                      <button
+                        type="button"
+                        disabled={Boolean(busyText)}
+                        onClick={() => void handleDownloadSingleJpg(item, idx)}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 bg-white border border-royalblue text-royalblue hover:bg-blue-50 font-semibold rounded cursor-pointer shrink-0"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        JPG
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      disabled={Boolean(busyText)}
-                      onClick={() => void handleDownloadSingleJpg(item, idx)}
-                      className="inline-flex items-center gap-1 px-3 py-1.5 bg-white border border-royalblue text-royalblue hover:bg-blue-50 font-semibold rounded cursor-pointer shrink-0"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      JPG
-                    </button>
-                  </div>
-                ))}
+                  ))}
+                </div>
               </div>
-            </div>
+            )}
+
+            {pdfPageDocs.length > 0 && (
+              <div className="border-t border-slate-200 pt-3 text-[11px] text-slate-600 flex items-start gap-2">
+                <FileText className="w-4 h-4 text-royalblue shrink-0 mt-0.5" />
+                <span>
+                  {pdfPageDocs.length} uploaded PDF page{pdfPageDocs.length > 1 ? 's' : ''} are embedded at original vector quality inside the downloaded One-Page / Multi-Page A4 PDF (not downgraded to JPG).
+                </span>
+              </div>
+            )}
           </div>
 
           {/* Authorized Print Integration */}
@@ -1832,7 +2561,7 @@ export const WhatsAppDocumentScanner: React.FC<WhatsAppDocumentScannerProps> = (
 
             <button
               type="button"
-              disabled={Boolean(busyText) || docs.length === 0}
+              disabled={Boolean(busyText) || activeDocs.length === 0}
               onClick={() => void handlePrintAction()}
               className="w-full inline-flex items-center justify-center gap-2 bg-royalblue hover:bg-royalblue-dark disabled:opacity-50 text-white text-sm font-bold py-3 rounded-lg cursor-pointer"
             >

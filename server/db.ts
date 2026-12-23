@@ -21,6 +21,7 @@ const migrationFiles = [
   './db/migrations/005_important_document_library.sql',
   './db/migrations/006_universal_print_monitor.sql',
   './db/migrations/007_barcode_billing_upi.sql',
+  './db/migrations/008_payment_approval_auto_print.sql',
 ];
 for (const rel of migrationFiles) {
   const migrationSql = fs.readFileSync(path.resolve(rel), 'utf8');
@@ -96,6 +97,58 @@ ensureColumn('universal_spooler_jobs', 'review_reason', 'TEXT');
 // Additive columns on important_document_print_links so print counts increment only on confirmed completion
 ensureColumn('important_document_print_links', 'print_status', "TEXT NOT NULL DEFAULT 'QUEUED'");
 ensureColumn('important_document_print_links', 'counted_in_doc_stats', 'INTEGER NOT NULL DEFAULT 0');
+
+// Additive columns on print_orders for Admin Payment Approval Based Auto Print
+ensureColumn('print_orders', 'canonical_payment_status', "TEXT NOT NULL DEFAULT 'PENDING'");
+ensureColumn('print_orders', 'canonical_print_status', "TEXT NOT NULL DEFAULT 'WAITING_FOR_PAYMENT'");
+ensureColumn('print_orders', 'service_type', "TEXT NOT NULL DEFAULT 'A4_DOCUMENT'");
+ensureColumn('print_orders', 'printer_role', "TEXT NOT NULL DEFAULT 'BROTHER_A4'");
+ensureColumn('print_orders', 'payment_confirmed_by_id', 'TEXT');
+ensureColumn('print_orders', 'payment_confirmed_by_role', 'TEXT');
+ensureColumn('print_orders', 'payment_approval_idempotency_key', 'TEXT');
+
+// Additive columns on print_jobs for printer role routing and idempotency protection
+ensureColumn('print_jobs', 'printer_role', "TEXT NOT NULL DEFAULT 'BROTHER_A4'");
+ensureColumn('print_jobs', 'idempotency_key', 'TEXT');
+
+// Unique partial indexes for duplicate approval / duplicate print job protection
+db.exec(`
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_print_jobs_idempotency_key
+    ON print_jobs(idempotency_key)
+    WHERE idempotency_key IS NOT NULL AND idempotency_key != '';
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_print_orders_approval_idem_key
+    ON print_orders(payment_approval_idempotency_key)
+    WHERE payment_approval_idempotency_key IS NOT NULL AND payment_approval_idempotency_key != '';
+`);
+
+// Idempotent backfill of canonical statuses for pre-existing orders (safe on repeated startups)
+db.exec(`
+  UPDATE print_orders
+  SET canonical_payment_status = CASE
+    WHEN payment_status IN ('PAYMENT_APPROVED', 'CASH_RECEIVED') THEN 'PAID'
+    WHEN payment_status = 'PAYMENT_REJECTED' THEN 'REJECTED'
+    ELSE 'PENDING'
+  END
+  WHERE canonical_payment_status = 'PENDING'
+    AND payment_status IN ('PAYMENT_APPROVED', 'CASH_RECEIVED', 'PAYMENT_REJECTED');
+
+  UPDATE print_orders
+  SET canonical_print_status = CASE
+    WHEN print_status = 'COMPLETED' THEN 'PRINTED'
+    WHEN print_status = 'FAILED' THEN 'FAILED'
+    WHEN print_status IN ('PRINTING', 'SPOOLER_SUBMITTED') THEN 'PRINTING'
+    WHEN print_status = 'PRINT_QUEUED' THEN 'QUEUED'
+    ELSE 'WAITING_FOR_PAYMENT'
+  END
+  WHERE canonical_print_status = 'WAITING_FOR_PAYMENT'
+    AND print_status IN ('COMPLETED', 'FAILED', 'PRINTING', 'SPOOLER_SUBMITTED', 'PRINT_QUEUED');
+
+  UPDATE print_orders
+  SET payment_confirmed_by_role = 'ADMIN'
+  WHERE payment_confirmed_by_role IS NULL
+    AND verified_by_admin IS NOT NULL
+    AND payment_status IN ('PAYMENT_APPROVED', 'CASH_RECEIVED');
+`);
 
 // Isolated private records table for Universal ID Card Generator Studio outputs
 db.exec(`
@@ -209,6 +262,13 @@ export interface PrintOrderRow {
   verified_at: string | null;
   expires_at: string;
   print_status: string;
+  canonical_payment_status?: 'PENDING' | 'PAID' | 'REJECTED';
+  canonical_print_status?: 'WAITING_FOR_PAYMENT' | 'QUEUED' | 'PRINTING' | 'PRINTED' | 'FAILED';
+  service_type?: 'A4_DOCUMENT' | 'PVC_CARD' | 'OTHER';
+  printer_role?: 'BROTHER_A4' | 'EPSON_L8050';
+  payment_confirmed_by_id?: string | null;
+  payment_confirmed_by_role?: string | null;
+  payment_approval_idempotency_key?: string | null;
   print_error_message: string | null;
   cancelled_at: string | null;
   created_at: string;

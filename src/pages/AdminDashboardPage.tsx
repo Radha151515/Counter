@@ -65,6 +65,7 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
   const [dashboard, setDashboard] = useState<AdminDashboardData | null>(null);
   const [loading, setLoading] = useState(false);
   const [actionBusyId, setActionBusyId] = useState<number | null>(null);
+  const [pendingCashConfirmOrderId, setPendingCashConfirmOrderId] = useState<number | null>(null);
   const [errorMsg, setErrorMsg] = useState('');
   const [successMsg, setSuccessMsg] = useState('');
 
@@ -320,6 +321,67 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
       await fetchDashboard(adminToken);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Action failed');
+    } finally {
+      setActionBusyId(null);
+    }
+  };
+
+  const confirmPaymentAndPrint = async (
+    order: AdminOrderRecord,
+    opts?: {
+      assignedPrinter?: string;
+      printMode?: 'SIMPLEX' | 'DUPLEX';
+      cashConfirmed?: boolean;
+      upiVerified?: boolean;
+    },
+  ) => {
+    setErrorMsg('');
+    setSuccessMsg('');
+    setActionBusyId(order.id);
+    setPendingCashConfirmOrderId(null);
+    try {
+      const resp = await apiRequest<{
+        ok: boolean;
+        print_job_id: number;
+        assigned_printer: string;
+        printer_role: string;
+        agent_online: boolean;
+        duplicate_blocked?: boolean;
+      }>(
+        `/api/admin/orders/${order.id}/confirm-payment-and-print`,
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-idempotency-key': `admin-confirm-${order.id}`,
+          },
+          body: JSON.stringify({
+            idempotency_key: `admin-confirm-${order.id}`,
+            assigned_printer: opts?.assignedPrinter || undefined,
+            print_mode: opts?.printMode || undefined,
+            cash_confirmed: order.payment_mode === 'CASH' ? opts?.cashConfirmed === true : false,
+            upi_verified: order.payment_mode === 'UPI_QR' ? opts?.upiVerified === true : false,
+          }),
+        },
+        { adminToken },
+      );
+
+      if (resp.duplicate_blocked) {
+        setSuccessMsg(
+          `Already confirmed: Print job #${resp.print_job_id} is already linked to ${order.order_code} (${resp.assigned_printer}). No duplicate print job created.`,
+        );
+      } else if (!resp.agent_online) {
+        setSuccessMsg(
+          `Payment confirmed (PAID) & job #${resp.print_job_id} safely queued for ${resp.assigned_printer}. Print will start automatically when the Print Agent reconnects.`,
+        );
+      } else {
+        setSuccessMsg(
+          `Payment confirmed (PAID) & auto-print queued on ${resp.assigned_printer} (Job #${resp.print_job_id}) for ${order.order_code}.`,
+        );
+      }
+      await fetchDashboard(adminToken);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Payment approval failed');
     } finally {
       setActionBusyId(null);
     }
@@ -929,18 +991,46 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                 <tbody className="divide-y divide-slate-200">
                   {filteredOrders.map((o) => {
                     const isBusy = actionBusyId === o.id;
-                    const awaitingUpiVerify = ['SCREENSHOT_SUBMITTED', 'ADMIN_VERIFICATION_PENDING'].includes(
-                      o.payment_status,
+                    const canonicalPay = o.canonical_payment_status || (
+                      ['PAYMENT_APPROVED', 'CASH_RECEIVED'].includes(o.payment_status)
+                        ? 'PAID'
+                        : o.payment_status === 'PAYMENT_REJECTED'
+                          ? 'REJECTED'
+                          : 'PENDING'
                     );
-                    const awaitingCash = o.payment_status === 'CASH_PENDING';
+                    const canonicalPrint = o.canonical_print_status || (
+                      o.print_status === 'COMPLETED'
+                        ? 'PRINTED'
+                        : o.print_status === 'FAILED'
+                          ? 'FAILED'
+                          : ['PRINTING', 'SPOOLER_SUBMITTED'].includes(o.print_status)
+                            ? 'PRINTING'
+                            : o.print_status === 'PRINT_QUEUED'
+                              ? 'QUEUED'
+                              : 'WAITING_FOR_PAYMENT'
+                    );
+                    const awaitingUpiVerify =
+                      o.payment_mode === 'UPI_QR' &&
+                      ['PAYMENT_PENDING', 'SCREENSHOT_SUBMITTED', 'ADMIN_VERIFICATION_PENDING'].includes(
+                        o.payment_status,
+                      ) &&
+                      !o.cancelled_at;
+                    const awaitingCash =
+                      o.payment_mode === 'CASH' && o.payment_status === 'CASH_PENDING' && !o.cancelled_at;
+                    const isConfirmingCash = pendingCashConfirmOrderId === o.id;
                     const canRetryPrint =
                       o.print_status === 'FAILED' &&
                       ['PAYMENT_APPROVED', 'CASH_RECEIVED'].includes(o.payment_status);
+                    const targetPrinterLabel =
+                      o.service_type === 'PVC_CARD' || o.printer_role === 'EPSON_L8050'
+                        ? 'PVC Card · Epson L8050'
+                        : 'A4 Document · Brother A4';
 
                     return (
                       <tr key={o.id} className="hover:bg-slate-50/70 align-top">
                         <td className="py-3 px-4 whitespace-nowrap">
                           <div className="font-mono font-bold text-royalblue tabular-nums">{o.order_code}</div>
+                          <div className="text-[11px] font-semibold text-slate-700 mt-0.5">{targetPrinterLabel}</div>
                           <div className="text-xs text-slate-500 tabular-nums mt-0.5">
                             {new Date(o.created_at).toLocaleString('en-IN')}
                           </div>
@@ -968,10 +1058,10 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
 
                         <td className="py-3 px-4 whitespace-nowrap">
                           <div className="text-xs text-slate-700 font-medium">
-                            {o.payment_mode === 'UPI_QR' ? 'UPI QR (Free)' : o.payment_mode === 'CASH' ? 'Cash' : 'Unselected'}
+                            {o.payment_mode === 'UPI_QR' ? 'Online UPI' : o.payment_mode === 'CASH' ? 'Cash' : 'Unselected'}
                           </div>
-                          <div className={`text-xs mt-0.5 ${getStatusColorClass(o.payment_status)}`}>
-                            {formatStatusLabel(o.payment_status)}
+                          <div className={`text-xs mt-0.5 ${getStatusColorClass(canonicalPay)}`}>
+                            {canonicalPay} · {formatStatusLabel(o.payment_status)}
                           </div>
                           {o.upi_utr_reference && (
                             <div className="text-[11px] font-mono text-slate-500 mt-0.5">
@@ -981,12 +1071,16 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                           {o.verified_by_admin && (
                             <div className="text-[11px] text-slate-500 mt-0.5">
                               By: {o.verified_by_admin}
+                              {o.verified_at ? ` · ${new Date(o.verified_at).toLocaleTimeString('en-IN')}` : ''}
                             </div>
                           )}
                         </td>
 
                         <td className="py-3 px-4 whitespace-nowrap">
-                          <div className={`text-xs ${getStatusColorClass(o.print_job?.job_status || o.print_status)}`}>
+                          <div className={`text-xs ${getStatusColorClass(canonicalPrint)}`}>
+                            {canonicalPrint}
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-0.5">
                             {formatStatusLabel(o.print_job?.job_status || o.print_status)}
                           </div>
                           {o.print_job?.assigned_printer && (
@@ -1032,18 +1126,11 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                                 <button
                                   type="button"
                                   disabled={isBusy}
-                                  onClick={() =>
-                                    runOrderMutation(
-                                      o.id,
-                                      `/api/admin/orders/${o.id}/verify-payment-and-print`,
-                                      {},
-                                      `Payment verified & print queued on ${dashboard?.settings.selected_printer_name || 'Brother A4'} for ${o.order_code}.`,
-                                    )
-                                  }
-                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-semibold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 rounded-md whitespace-nowrap cursor-pointer"
+                                  onClick={() => void confirmPaymentAndPrint(o, { upiVerified: true })}
+                                  className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 rounded-md whitespace-nowrap cursor-pointer"
                                 >
                                   <ShieldCheck className="w-3.5 h-3.5" />
-                                  VERIFY PAYMENT &amp; PRINT
+                                  RECEIVED PAYMENT &amp; START PRINT
                                 </button>
                                 <button
                                   type="button"
@@ -1069,23 +1156,16 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                               </>
                             )}
 
-                            {awaitingCash && (
+                            {awaitingCash && !isConfirmingCash && (
                               <>
                                 <button
                                   type="button"
                                   disabled={isBusy}
-                                  onClick={() =>
-                                    runOrderMutation(
-                                      o.id,
-                                      `/api/admin/orders/${o.id}/received-cash-and-print`,
-                                      {},
-                                      `Cash received & print queued on ${dashboard?.settings.selected_printer_name || 'Brother A4'} for ${o.order_code}.`,
-                                    )
-                                  }
+                                  onClick={() => setPendingCashConfirmOrderId(o.id)}
                                   className="inline-flex items-center gap-1 px-3 py-1.5 text-xs font-bold text-white bg-saffron hover:bg-saffron-dark disabled:opacity-60 rounded-md whitespace-nowrap cursor-pointer"
                                 >
                                   <Check className="w-3.5 h-3.5" />
-                                  RECEIVED CASH &amp; PRINT
+                                  RECEIVED PAYMENT &amp; START PRINT
                                 </button>
                                 <button
                                   type="button"
@@ -1097,6 +1177,31 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                                   Preview &amp; Select Printer
                                 </button>
                               </>
+                            )}
+
+                            {awaitingCash && isConfirmingCash && (
+                              <div className="flex flex-wrap items-center gap-1.5 bg-orange-50 border border-orange-300 rounded-md px-2.5 py-1.5">
+                                <span className="text-[11px] font-semibold text-orange-950">
+                                  Confirm {formatRupees(o.total_amount_paise)} cash received?
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => void confirmPaymentAndPrint(o, { cashConfirmed: true })}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-bold text-white bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 rounded cursor-pointer whitespace-nowrap"
+                                >
+                                  <Check className="w-3 h-3" />
+                                  Confirm &amp; Print
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => setPendingCashConfirmOrderId(null)}
+                                  className="px-2 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 hover:bg-slate-50 rounded cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
                             )}
 
                             {canRetryPrint && (
@@ -2026,35 +2131,32 @@ export const AdminDashboardPage: React.FC<AdminDashboardPageProps> = ({
                     onClick={async () => {
                       const target = dispatchTarget;
                       setDispatchTarget(null);
-                      const endpoint =
-                        target.mode === 'UPI'
-                          ? `/api/admin/orders/${target.order.id}/verify-payment-and-print`
-                          : target.mode === 'CASH'
-                            ? `/api/admin/orders/${target.order.id}/received-cash-and-print`
-                            : `/api/admin/orders/${target.order.id}/retry-print`;
-                      const okMsg =
-                        target.mode === 'UPI'
-                          ? `UPI verified & dispatched ${target.order.order_code} to ${target.selectedPrinter}.`
-                          : target.mode === 'CASH'
-                            ? `Cash received & dispatched ${target.order.order_code} to ${target.selectedPrinter}.`
-                            : `Re-queued ${target.order.order_code} to ${target.selectedPrinter}.`;
+                      if (target.mode === 'UPI' || target.mode === 'CASH') {
+                        await confirmPaymentAndPrint(target.order, {
+                          assignedPrinter: target.selectedPrinter,
+                          printMode: target.printMode,
+                          upiVerified: target.mode === 'UPI',
+                          cashConfirmed: target.mode === 'CASH',
+                        });
+                        return;
+                      }
                       await runOrderMutation(
                         target.order.id,
-                        endpoint,
+                        `/api/admin/orders/${target.order.id}/retry-print`,
                         {
                           assigned_printer: target.selectedPrinter,
                           print_mode: target.printMode,
                         },
-                        okMsg,
+                        `Re-queued ${target.order.order_code} to ${target.selectedPrinter}.`,
                       );
                     }}
                     className="w-full inline-flex items-center justify-center gap-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 text-white font-bold py-2.5 px-4 rounded-lg cursor-pointer"
                   >
                     <Printer className="w-4 h-4" />
                     {dispatchTarget.mode === 'UPI'
-                      ? 'Confirm UPI & Send to Printer'
+                      ? 'RECEIVED PAYMENT & START PRINT (UPI)'
                       : dispatchTarget.mode === 'CASH'
-                        ? 'Confirm Cash Received & Send to Printer'
+                        ? 'RECEIVED PAYMENT & START PRINT (Cash)'
                         : 'Send Retry Job to Printer'}
                   </button>
                   <button

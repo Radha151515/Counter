@@ -49,12 +49,17 @@ export interface CustomerOrderSummary {
   rate_per_sheet_paise: number;
   total_amount_paise: number;
   print_mode: 'SIMPLEX' | 'DUPLEX';
+  service_type?: 'A4_DOCUMENT' | 'PVC_CARD' | 'OTHER';
+  printer_role?: 'BROTHER_A4' | 'EPSON_L8050';
   payment_mode: 'UNSELECTED' | 'UPI_QR' | 'CASH';
   payment_status: string;
+  canonical_payment_status?: 'PENDING' | 'PAID' | 'REJECTED';
   payment_rejection_reason: string | null;
   print_status: string;
+  canonical_print_status?: 'WAITING_FOR_PAYMENT' | 'QUEUED' | 'PRINTING' | 'PRINTED' | 'FAILED';
   upi_utr_reference: string | null;
   screenshot_submitted_at: string | null;
+  verified_at?: string | null;
   expires_at: string;
   created_at: string;
 }
@@ -78,6 +83,8 @@ export interface AdminOrderRecord extends CustomerOrderSummary {
   customer_mobile: string | null;
   verified_by_admin: string | null;
   verified_at: string | null;
+  payment_confirmed_by_id?: string | null;
+  payment_confirmed_by_role?: string | null;
   print_error_message: string | null;
   cancelled_at: string | null;
   items: OrderItemPublic[];
@@ -91,6 +98,7 @@ export interface AdminOrderRecord extends CustomerOrderSummary {
   print_job: {
     id: number;
     assigned_printer: string;
+    printer_role?: string;
     job_status: string;
     attempts: number;
     spooler_job_id: string | null;

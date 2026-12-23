@@ -29,6 +29,12 @@ export function formatRupees(paise: number): string {
 
 export function formatStatusLabel(status: string): string {
   const map: Record<string, string> = {
+    PENDING: 'Pending',
+    PAID: 'Paid',
+    REJECTED: 'Rejected',
+    WAITING_FOR_PAYMENT: 'Waiting for Payment',
+    WAITING_FOR_PAYMENT_CONFIRMATION: 'Waiting for Payment Confirmation',
+    PRINTED: 'Printed',
     PAYMENT_PENDING: 'Payment Pending',
     SCREENSHOT_SUBMITTED: 'Screenshot Submitted',
     ADMIN_VERIFICATION_PENDING: 'Verification Pending',
@@ -53,11 +59,14 @@ export function formatStatusLabel(status: string): string {
 }
 
 export function getStatusColorClass(status: string): string {
-  if (['PAYMENT_APPROVED', 'CASH_RECEIVED', 'COMPLETED', 'SPOOLER_DELIVERED'].includes(status)) {
+  if (['PAID', 'PRINTED', 'PAYMENT_APPROVED', 'CASH_RECEIVED', 'COMPLETED', 'SPOOLER_DELIVERED'].includes(status)) {
     return 'text-emerald-700 font-semibold';
   }
   if (
     [
+      'PENDING',
+      'WAITING_FOR_PAYMENT',
+      'WAITING_FOR_PAYMENT_CONFIRMATION',
       'ADMIN_VERIFICATION_PENDING',
       'SCREENSHOT_SUBMITTED',
       'CASH_PENDING',
@@ -70,7 +79,7 @@ export function getStatusColorClass(status: string): string {
   ) {
     return 'text-amber-700 font-semibold';
   }
-  if (['PAYMENT_REJECTED', 'FAILED', 'EXPIRED', 'CANCELLED'].includes(status)) {
+  if (['REJECTED', 'PAYMENT_REJECTED', 'FAILED', 'EXPIRED', 'CANCELLED'].includes(status)) {
     return 'text-red-700 font-semibold';
   }
   return 'text-slate-600 font-medium';

@@ -983,14 +983,18 @@ export const CustomerCounterPage: React.FC<CustomerCounterPageProps> = ({
             <div className="border-t border-slate-200 pt-4 space-y-2 text-sm">
               <div className="flex justify-between items-center">
                 <span className="text-slate-500">Payment Status</span>
-                <span className={getStatusColorClass(order.payment_status)}>
+                <span className={getStatusColorClass(order.canonical_payment_status || order.payment_status)}>
                   {formatStatusLabel(order.payment_status)}
+                  {order.canonical_payment_status ? ` (${order.canonical_payment_status})` : ''}
                 </span>
               </div>
               <div className="flex justify-between items-center">
                 <span className="text-slate-500">Print Status</span>
-                <span className={getStatusColorClass(order.print_status)}>
-                  {formatStatusLabel(order.print_status)}
+                <span className={getStatusColorClass(order.canonical_print_status || order.print_status)}>
+                  {order.canonical_print_status === 'WAITING_FOR_PAYMENT' &&
+                  !['PAYMENT_APPROVED', 'CASH_RECEIVED'].includes(order.payment_status)
+                    ? 'WAITING FOR PAYMENT CONFIRMATION'
+                    : formatStatusLabel(order.canonical_print_status || order.print_status)}
                 </span>
               </div>
             </div>
@@ -1088,6 +1092,9 @@ export const CustomerCounterPage: React.FC<CustomerCounterPageProps> = ({
                 {/* Cash Pending View */}
                 {order.payment_mode === 'CASH' && order.payment_status === 'CASH_PENDING' && (
                   <div className="bg-orange-50/70 border border-orange-200 rounded-xl p-6 text-center space-y-2">
+                    <p className="text-xs font-extrabold tracking-wide uppercase text-amber-800">
+                      WAITING FOR PAYMENT CONFIRMATION
+                    </p>
                     <p className="text-lg font-extrabold text-saffron">
                       कृपया काउंटर पर नकद भुगतान करें।
                     </p>
@@ -1096,7 +1103,7 @@ export const CustomerCounterPage: React.FC<CustomerCounterPageProps> = ({
                       <strong className="font-mono tabular-nums">{formatRupees(order.total_amount_paise)}</strong>
                     </p>
                     <p className="text-xs text-slate-600 pt-1">
-                      काउंटर पर नकद जमा करने के बाद Admin एक क्लिक में आपका प्रिंट शुरू कर देंगे।
+                      काउंटर पर नकद जमा करने के बाद Admin भुगतान पुष्टि करते ही आपका प्रिंट अपने-आप शुरू हो जाएगा।
                     </p>
                   </div>
                 )}
@@ -1170,8 +1177,11 @@ export const CustomerCounterPage: React.FC<CustomerCounterPageProps> = ({
 
                     {order.payment_status === 'ADMIN_VERIFICATION_PENDING' ? (
                       <div className="bg-amber-50 border border-amber-200 rounded-xl p-5 text-center space-y-2">
+                        <p className="text-xs font-extrabold tracking-wide uppercase text-amber-900">
+                          WAITING FOR PAYMENT CONFIRMATION
+                        </p>
                         <p className="font-bold text-amber-950 text-sm sm:text-base">
-                          आपका Payment Screenshot प्राप्त हो गया है। Admin द्वारा भुगतान की पुष्टि होने के बाद ही Printing शुरू होगी।
+                          आपका Payment Screenshot प्राप्त हो गया है। Admin द्वारा भुगतान की पुष्टि होने के बाद ही Printing अपने-आप शुरू होगी।
                         </p>
                         <p className="text-xs text-amber-800 inline-flex items-center justify-center gap-1.5">
                           <RefreshCw className="w-3.5 h-3.5 animate-spin" />

@@ -1,7 +1,7 @@
 // Pure client-side WhatsApp Document Scanner & One-Page A4 PDF Engine.
 // 100% local in-browser processing: zero server uploads for scanning, zero external AI calls.
 
-import { PDFDocument } from 'pdf-lib';
+import { PDFDocument, degrees } from 'pdf-lib';
 import {
   applyCardAdjustmentsToRgba,
   CardAdjustmentSettings,
@@ -1072,3 +1072,319 @@ export function createStoredZipBytes(entries: Array<{ filename: string; bytes: U
 }
 
 export { NEUTRAL_CARD_ADJUSTMENTS };
+
+// ============================================================================
+// 5. VECTOR-PRESERVING MIXED IMAGE + PDF A4 COMBINER
+// Embeds original PDF pages directly via pdf-lib embedPage() so text, vectors,
+// fonts, and sharpness stay lossless (never downgraded to low-quality images).
+// ============================================================================
+
+export type ScannerUploadKind = 'pdf' | 'jpeg' | 'png';
+
+export const SCANNER_MAX_IMAGE_BYTES = 15 * 1024 * 1024; // 15 MB per image
+export const SCANNER_MAX_PDF_BYTES = 25 * 1024 * 1024; // 25 MB per PDF
+
+export function validateScannerUploadMeta(params: {
+  filename: string;
+  sizeBytes: number;
+  detectedKind: ScannerUploadKind;
+}): { ok: true } | { ok: false; reason: string } {
+  if (params.sizeBytes <= 0) {
+    return { ok: false, reason: 'File is empty' };
+  }
+  if (params.detectedKind === 'pdf') {
+    if (params.sizeBytes > SCANNER_MAX_PDF_BYTES) {
+      return { ok: false, reason: 'PDF exceeds 25 MB limit' };
+    }
+    return { ok: true };
+  }
+  if (params.detectedKind === 'jpeg' || params.detectedKind === 'png') {
+    if (params.sizeBytes > SCANNER_MAX_IMAGE_BYTES) {
+      return { ok: false, reason: 'Image exceeds 15 MB limit' };
+    }
+    return { ok: true };
+  }
+  return { ok: false, reason: 'Only JPG, JPEG, PNG, and PDF files are supported' };
+}
+
+export interface RotatedDrawBox {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** Counter-clockwise degrees expected by pdf-lib's degrees() */
+  pdfRotateDeg: number;
+}
+
+/**
+ * Compute exact pdf-lib drawEmbeddedPage/drawImage placement so a page rotated
+ * clockwise by 0, 90, 180, or 270 degrees fits centered inside [boxX, boxY, boxW, boxH]
+ * (PDF bottom-left origin) with zero clipping or off-page drift.
+ */
+export function computeRotatedPageDrawBox(
+  srcWidthPt: number,
+  srcHeightPt: number,
+  rotationCw: RotationDegrees,
+  boxX: number,
+  boxY: number,
+  boxW: number,
+  boxH: number,
+): RotatedDrawBox {
+  const safeW = Math.max(1, srcWidthPt);
+  const safeH = Math.max(1, srcHeightPt);
+  const rot = ((((rotationCw % 360) + 360) % 360) as RotationDegrees);
+  const swapped = rot === 90 || rot === 270;
+  const effW = swapped ? safeH : safeW;
+  const effH = swapped ? safeW : safeH;
+
+  const scale = Math.min(boxW / effW, boxH / effH);
+  const drawW = safeW * scale;
+  const drawH = safeH * scale;
+  const renderedW = effW * scale;
+  const renderedH = effH * scale;
+
+  const minX = boxX + (boxW - renderedW) / 2;
+  const minY = boxY + (boxH - renderedH) / 2;
+
+  // pdf-lib rotates counter-clockwise around anchor (x, y).
+  // For CW rotation R:
+  //   0°   -> CCW 0°:   anchor at (minX, minY)
+  //   90°  -> CCW 270°: (u,v) -> (v, -u), so anchor at (minX, minY + renderedH)
+  //   180° -> CCW 180°: (u,v) -> (-u,-v), so anchor at (minX + renderedW, minY + renderedH)
+  //   270° -> CCW 90°:  (u,v) -> (-v, u), so anchor at (minX + renderedW, minY)
+  if (rot === 90) {
+    return { x: minX, y: minY + renderedH, width: drawW, height: drawH, pdfRotateDeg: -90 };
+  }
+  if (rot === 180) {
+    return { x: minX + renderedW, y: minY + renderedH, width: drawW, height: drawH, pdfRotateDeg: -180 };
+  }
+  if (rot === 270) {
+    return { x: minX + renderedW, y: minY, width: drawW, height: drawH, pdfRotateDeg: 90 };
+  }
+  return { x: minX, y: minY, width: drawW, height: drawH, pdfRotateDeg: 0 };
+}
+
+export interface CombinedImageItem {
+  kind: 'IMAGE';
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  isIdCardSide?: 'NONE' | 'FRONT' | 'BACK';
+  /** Provide canvas in browser OR jpgBytes directly in Node/unit tests */
+  canvas?: HTMLCanvasElement;
+  jpgBytes?: Uint8Array;
+}
+
+export interface CombinedPdfPageItem {
+  kind: 'PDF_PAGE';
+  id: string;
+  name: string;
+  sourcePdfId: string;
+  sourcePdfBytes: Uint8Array;
+  /** 0-based page index inside the source PDF */
+  sourcePageIndex: number;
+  /** Natural rendered width/height in points (after any source PDF rotation metadata) */
+  width: number;
+  height: number;
+  /** Additional user clockwise rotation applied in scanner studio */
+  rotation: RotationDegrees;
+  isIdCardSide?: 'NONE';
+}
+
+export type CombinedA4Item = CombinedImageItem | CombinedPdfPageItem;
+
+export interface CombinedPdfResult {
+  pdfBytes: Uint8Array;
+  pageCount: number;
+  vectorPdfPagesEmbedded: number;
+  imagesEmbedded: number;
+}
+
+async function resolveImageJpgBytes(item: CombinedImageItem): Promise<Uint8Array> {
+  if (item.jpgBytes) return item.jpgBytes;
+  if (!item.canvas) {
+    throw new Error(`MISSING_IMAGE_DATA:${item.name}`);
+  }
+  return canvasToJpegBytesWith300Dpi(item.canvas, 0.96);
+}
+
+/**
+ * Combines scanned images and original PDF pages into a strict A4 PDF
+ * (210×297 mm Portrait or 297×210 mm Landscape) while keeping all PDF pages
+ * in lossless vector quality via pdf-lib embedPage().
+ */
+export async function generateCombinedA4PdfBytes(
+  items: CombinedA4Item[],
+  options: {
+    layoutMode: ScannerLayoutMode;
+    orientation: A4Orientation;
+    marginMm: number;
+    spacingMm: number;
+    pairIdCards?: boolean;
+  },
+): Promise<CombinedPdfResult> {
+  const outPdf = await PDFDocument.create();
+  const pageWmm = options.orientation === 'LANDSCAPE' ? A4_MM_PORTRAIT.height : A4_MM_PORTRAIT.width;
+  const pageHmm = options.orientation === 'LANDSCAPE' ? A4_MM_PORTRAIT.width : A4_MM_PORTRAIT.height;
+  const pageW = pageWmm * MM_TO_PT;
+  const pageH = pageHmm * MM_TO_PT;
+  const m = Math.max(0, Math.min(25, options.marginMm));
+  const gap = Math.max(0, Math.min(20, options.spacingMm));
+
+  // Cache parsed source PDFs so multi-page uploads parse once per file
+  const sourceDocCache = new Map<string, PDFDocument>();
+  const getSourcePdf = async (sourcePdfId: string, bytes: Uint8Array) => {
+    let cached = sourceDocCache.get(sourcePdfId);
+    if (!cached) {
+      cached = await PDFDocument.load(bytes, { ignoreEncryption: false });
+      sourceDocCache.set(sourcePdfId, cached);
+    }
+    return cached;
+  };
+
+  let vectorPdfPagesEmbedded = 0;
+  let imagesEmbedded = 0;
+
+  const drawItemInMmBox = async (
+    targetPage: ReturnType<PDFDocument['addPage']>,
+    item: CombinedA4Item,
+    boxXMm: number,
+    boxYMmTop: number,
+    boxWMm: number,
+    boxHMm: number,
+  ) => {
+    const boxXPt = boxXMm * MM_TO_PT;
+    const boxWPt = boxWMm * MM_TO_PT;
+    const boxHPt = boxHMm * MM_TO_PT;
+    const boxYPtBottom = pageH - (boxYMmTop + boxHMm) * MM_TO_PT;
+
+    if (item.kind === 'PDF_PAGE') {
+      const srcDoc = await getSourcePdf(item.sourcePdfId, item.sourcePdfBytes);
+      const srcPage = srcDoc.getPage(item.sourcePageIndex);
+      const embedded = await outPdf.embedPage(srcPage);
+      const box = computeRotatedPageDrawBox(
+        embedded.width,
+        embedded.height,
+        item.rotation,
+        boxXPt,
+        boxYPtBottom,
+        boxWPt,
+        boxHPt,
+      );
+      targetPage.drawPage(embedded, {
+        x: box.x,
+        y: box.y,
+        width: box.width,
+        height: box.height,
+        rotate: box.pdfRotateDeg !== 0 ? degrees(box.pdfRotateDeg) : undefined,
+      });
+      vectorPdfPagesEmbedded += 1;
+    } else {
+      const jpgBytes = await resolveImageJpgBytes(item);
+      const embedded = await outPdf.embedJpg(jpgBytes);
+      const ar = item.width / Math.max(1, item.height);
+      let drawWMm = boxWMm;
+      let drawHMm = boxWMm / ar;
+      if (drawHMm > boxHMm) {
+        drawHMm = boxHMm;
+        drawWMm = boxHMm * ar;
+      }
+      const xPt = (boxXMm + (boxWMm - drawWMm) / 2) * MM_TO_PT;
+      const wPt = drawWMm * MM_TO_PT;
+      const hPt = drawHMm * MM_TO_PT;
+      const yPt = pageH - (boxYMmTop + (boxHMm - drawHMm) / 2 + drawHMm) * MM_TO_PT;
+      targetPage.drawImage(embedded, { x: xPt, y: yPt, width: wPt, height: hPt });
+      imagesEmbedded += 1;
+    }
+  };
+
+  if (items.length === 0) {
+    return { pdfBytes: await outPdf.save(), pageCount: 0, vectorPdfPagesEmbedded: 0, imagesEmbedded: 0 };
+  }
+
+  if (options.layoutMode === 'ONE_PAGE') {
+    const dims = items.map((it) => {
+      if (it.kind === 'PDF_PAGE') {
+        const swapped = it.rotation === 90 || it.rotation === 270;
+        return {
+          width: swapped ? it.height : it.width,
+          height: swapped ? it.width : it.height,
+          isIdCardSide: 'NONE' as const,
+        };
+      }
+      return { width: it.width, height: it.height, isIdCardSide: it.isIdCardSide };
+    });
+
+    const allImages = items.every((it) => it.kind === 'IMAGE');
+    const layout = computeA4OnePageLayout(dims, {
+      orientation: options.orientation,
+      marginMm: m,
+      spacingMm: gap,
+      idCardFrontBackMode: allImages && Boolean(options.pairIdCards) && items.length === 2,
+    });
+
+    const targetPage = outPdf.addPage([pageW, pageH]);
+    for (const slot of layout.slots) {
+      const item = items[slot.docIndex];
+      if (!item) continue;
+      await drawItemInMmBox(targetPage, item, slot.drawXMm, slot.drawYMm, slot.drawWMm, slot.drawHMm);
+    }
+
+    return {
+      pdfBytes: await outPdf.save(),
+      pageCount: outPdf.getPageCount(),
+      vectorPdfPagesEmbedded,
+      imagesEmbedded,
+    };
+  }
+
+  // MULTI_PAGE mode: preserve order & pair explicitly tagged ID Front+Back images on one A4 page
+  let i = 0;
+  while (i < items.length) {
+    const cur = items[i];
+    const next = items[i + 1];
+
+    if (
+      options.pairIdCards &&
+      cur.kind === 'IMAGE' &&
+      next?.kind === 'IMAGE' &&
+      cur.isIdCardSide === 'FRONT' &&
+      next.isIdCardSide === 'BACK'
+    ) {
+      const subLayout = computeA4OnePageLayout(
+        [
+          { width: cur.width, height: cur.height, isIdCardSide: 'FRONT' },
+          { width: next.width, height: next.height, isIdCardSide: 'BACK' },
+        ],
+        { orientation: options.orientation, marginMm: m, spacingMm: gap, idCardFrontBackMode: true },
+      );
+      const targetPage = outPdf.addPage([pageW, pageH]);
+      for (let k = 0; k < 2; k++) {
+        const slot = subLayout.slots[k];
+        await drawItemInMmBox(
+          targetPage,
+          k === 0 ? cur : next,
+          slot.drawXMm,
+          slot.drawYMm,
+          slot.drawWMm,
+          slot.drawHMm,
+        );
+      }
+      i += 2;
+      continue;
+    }
+
+    const targetPage = outPdf.addPage([pageW, pageH]);
+    await drawItemInMmBox(targetPage, cur, m, m, pageWmm - m * 2, pageHmm - m * 2);
+    i += 1;
+  }
+
+  return {
+    pdfBytes: await outPdf.save(),
+    pageCount: outPdf.getPageCount(),
+    vectorPdfPagesEmbedded,
+    imagesEmbedded,
+  };
+}
+

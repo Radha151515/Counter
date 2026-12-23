@@ -142,19 +142,34 @@ function verifySignedPayload<T>(token: string): T {
   return parsed;
 }
 
-export function issueAdminSessionToken(adminName: string, role: 'ADMIN' = 'ADMIN'): string {
+export type AuthRole = 'ADMIN' | 'SUPER_ADMIN' | 'CSC_OPERATOR' | 'CUSTOMER';
+
+const ALLOWED_AUTH_ROLES: ReadonlySet<string> = new Set<AuthRole>([
+  'ADMIN',
+  'SUPER_ADMIN',
+  'CSC_OPERATOR',
+  'CUSTOMER',
+]);
+
+export function issueAdminSessionToken(adminName: string, role: AuthRole = 'ADMIN'): string {
+  const safeRole: AuthRole = ALLOWED_AUTH_ROLES.has(role) ? role : 'CUSTOMER';
   return signPayload({
     typ: 'ADMIN_SESSION',
     name: adminName,
-    role,
+    role: safeRole,
     exp: Math.floor(Date.now() / 1000) + 8 * 60 * 60, // 8 hours
   });
 }
 
-export function verifyAdminSessionToken(token: string): { name: string; role: 'ADMIN' } {
+export function verifyAdminSessionToken(token: string): { name: string; role: AuthRole } {
   const data = verifySignedPayload<{ typ: string; name: string; role?: string }>(token);
   if (data.typ !== 'ADMIN_SESSION') throw new Error('INVALID_ADMIN_SESSION');
-  return { name: data.name, role: data.role === 'ADMIN' || !data.role ? 'ADMIN' : 'ADMIN' };
+  // Legacy tokens issued before explicit role claim default to ADMIN; explicit lower roles are NEVER elevated.
+  const rawRole = data.role === undefined || data.role === '' ? 'ADMIN' : String(data.role).toUpperCase();
+  if (!ALLOWED_AUTH_ROLES.has(rawRole)) {
+    throw new Error('INVALID_SESSION_ROLE');
+  }
+  return { name: data.name, role: rawRole as AuthRole };
 }
 
 export function issueCustomerOrderToken(orderCode: string): { token: string; tokenHash: string } {

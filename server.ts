@@ -67,6 +67,7 @@ import {
 } from './server/exportBuilders.ts';
 import {
   AllowedMime,
+  type AuthRole,
   BUSINESS_QR_DIR,
   checkUploadRateLimit,
   deletePrivateFileIfExists,
@@ -90,6 +91,16 @@ import {
   verifyShortLivedAssetToken,
   writePrivateFile,
 } from './server/security.ts';
+import {
+  canApprovePayment,
+  claimNextApprovedPrintJob,
+  confirmOrderPaymentAndEnqueuePrint,
+  mapCanonicalPaymentStatus,
+  mapCanonicalPrintStatus,
+  normalizeOrderServiceType,
+  PaymentApprovalError,
+  recordAgentPrintJobStatus,
+} from './server/paymentApproval.ts';
 import { buildBrotherA4DiagnosticPdf, buildMasterA4PrintPdf, DocBuildItem } from './server/pdfBuilder.ts';
 import {
   authorizePrintByBarcode,
@@ -114,7 +125,7 @@ import {
 
 interface AdminAuthedRequest extends Request {
   adminName?: string;
-  adminRole?: 'ADMIN';
+  adminRole?: AuthRole;
 }
 
 const app = express();
@@ -196,12 +207,17 @@ function sanitizeCustomerOrder(order: PrintOrderRow) {
     rate_per_sheet_paise: order.rate_per_sheet_paise,
     total_amount_paise: order.total_amount_paise,
     print_mode: order.print_mode,
+    service_type: normalizeOrderServiceType(order.service_type),
+    printer_role: order.printer_role === 'EPSON_L8050' ? 'EPSON_L8050' : 'BROTHER_A4',
     payment_mode: order.payment_mode,
     payment_status: order.payment_status,
+    canonical_payment_status: order.canonical_payment_status || mapCanonicalPaymentStatus(order.payment_status),
     payment_rejection_reason: order.payment_rejection_reason,
     print_status: order.print_status,
+    canonical_print_status: order.canonical_print_status || mapCanonicalPrintStatus(order.print_status),
     upi_utr_reference: order.upi_utr_reference,
     screenshot_submitted_at: order.screenshot_submitted_at,
+    verified_at: order.verified_at,
     expires_at: order.expires_at,
     created_at: order.created_at,
   };
@@ -216,7 +232,14 @@ function requireAdminAuth(req: AdminAuthedRequest, res: Response, next: NextFunc
   }
   try {
     const session = verifyAdminSessionToken(token);
-    if (session.role !== 'ADMIN') {
+    if (!canApprovePayment(session.role)) {
+      logAudit(
+        session.role === 'CUSTOMER' ? 'CUSTOMER' : 'ADMIN',
+        session.name || 'UNKNOWN',
+        'ADMIN_ROUTE_FORBIDDEN',
+        null,
+        { role: session.role, method: req.method, path: req.path },
+      );
       res.status(403).json({ error: 'ADMIN_ROLE_REQUIRED' });
       return;
     }
@@ -436,14 +459,19 @@ app.post('/api/counter/orders', upload.any(), async (req, res) => {
     const { token, tokenHash } = issueCustomerOrderToken(orderCode);
     const expiresAt = new Date(Date.now() + s.order_expiry_minutes * 60 * 1000).toISOString();
 
+    const serviceType = normalizeOrderServiceType(req.body?.service_type);
+    const printerRole = serviceType === 'PVC_CARD' ? 'EPSON_L8050' : 'BROTHER_A4';
+
     const insertTx = db.transaction(() => {
       const info = db
         .prepare(
           `INSERT INTO print_orders (
             order_code, customer_name, customer_mobile, customer_token_hash,
             total_a4_sheets, copies, rate_per_sheet_paise, total_amount_paise,
-            print_mode, merged_print_pdf_relpath, payment_mode, payment_status, expires_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'UNSELECTED', 'PAYMENT_PENDING', ?)`,
+            print_mode, service_type, printer_role, merged_print_pdf_relpath,
+            payment_mode, payment_status, canonical_payment_status,
+            print_status, canonical_print_status, expires_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'UNSELECTED', 'PAYMENT_PENDING', 'PENDING', 'AWAITING_PAYMENT', 'WAITING_FOR_PAYMENT', ?)`,
         )
         .run(
           orderCode,
@@ -455,6 +483,8 @@ app.post('/api/counter/orders', upload.any(), async (req, res) => {
           s.price_per_sheet_paise,
           totalAmountPaise,
           printMode,
+          serviceType,
+          printerRole,
           mergedRelpath,
           expiresAt,
         );
@@ -537,7 +567,11 @@ app.post('/api/counter/orders/:orderCode/select-payment', (req, res) => {
     const nextStatus = mode === 'CASH' ? 'CASH_PENDING' : 'PAYMENT_PENDING';
     db.prepare(
       `UPDATE print_orders
-       SET payment_mode = ?, payment_status = ?, updated_at = datetime('now')
+       SET payment_mode = ?,
+           payment_status = ?,
+           canonical_payment_status = 'PENDING',
+           canonical_print_status = 'WAITING_FOR_PAYMENT',
+           updated_at = datetime('now')
        WHERE id = ?`,
     ).run(mode, nextStatus, order.id);
 
@@ -602,6 +636,8 @@ app.post('/api/counter/orders/:orderCode/payment-proof', upload.single('screensh
       db.prepare(
         `UPDATE print_orders
          SET payment_status = 'ADMIN_VERIFICATION_PENDING',
+             canonical_payment_status = 'PENDING',
+             canonical_print_status = 'WAITING_FOR_PAYMENT',
              upi_utr_reference = ?,
              screenshot_submitted_at = ?,
              payment_rejection_reason = NULL,
@@ -756,6 +792,7 @@ app.get('/api/admin/dashboard', requireAdminAuth, (req: AdminAuthedRequest, res)
     id: number;
     order_id: number;
     assigned_printer: string;
+    printer_role?: string;
     job_status: string;
     attempts: number;
     spooler_job_id: string | null;
@@ -1047,14 +1084,20 @@ app.get('/api/admin/dashboard', requireAdminAuth, (req: AdminAuthedRequest, res)
       rate_per_sheet_paise: o.rate_per_sheet_paise,
       total_amount_paise: o.total_amount_paise,
       print_mode: o.print_mode,
+      service_type: normalizeOrderServiceType(o.service_type),
+      printer_role: o.printer_role === 'EPSON_L8050' ? 'EPSON_L8050' : 'BROTHER_A4',
       payment_mode: o.payment_mode,
       payment_status: o.payment_status,
+      canonical_payment_status: o.canonical_payment_status || mapCanonicalPaymentStatus(o.payment_status),
       upi_utr_reference: o.upi_utr_reference,
       screenshot_submitted_at: o.screenshot_submitted_at,
       payment_rejection_reason: o.payment_rejection_reason,
       verified_by_admin: o.verified_by_admin,
       verified_at: o.verified_at,
+      payment_confirmed_by_id: o.payment_confirmed_by_id || null,
+      payment_confirmed_by_role: o.payment_confirmed_by_role || null,
       print_status: o.print_status,
+      canonical_print_status: o.canonical_print_status || mapCanonicalPrintStatus(o.print_status),
       print_error_message: o.print_error_message,
       cancelled_at: o.cancelled_at,
       created_at: o.created_at,
@@ -1203,70 +1246,69 @@ app.get('/api/admin/secure-asset', (req, res) => {
   }
 });
 
-// Atomic VERIFY PAYMENT & PRINT (prevents duplicate clicks and duplicate print jobs)
+// Unified Atomic Admin Action: RECEIVED PAYMENT & START PRINT (UPI or Cash)
+app.post('/api/admin/orders/:id/confirm-payment-and-print', requireAdminAuth, (req: AdminAuthedRequest, res) => {
+  const orderId = Number(req.params.id);
+  const adminName = req.adminName || 'AVIRAJ Admin';
+  const adminRole = req.adminRole || 'CUSTOMER';
+  const overridePrinter = String(req.body?.assigned_printer || '').trim().slice(0, 120);
+  const rawMode = String(req.body?.print_mode || '').toUpperCase();
+  const overrideMode = rawMode === 'DUPLEX' || rawMode === 'SIMPLEX' ? rawMode : '';
+  const idempotencyKey = String(req.body?.idempotency_key || req.headers['x-idempotency-key'] || '').trim().slice(0, 128);
+  const cashConfirmed = req.body?.cash_confirmed === true;
+  const upiVerified = req.body?.upi_verified === true;
+
+  try {
+    const result = confirmOrderPaymentAndEnqueuePrint({
+      orderId,
+      actorId: adminName,
+      actorName: adminName,
+      actorRole: adminRole,
+      cashConfirmed,
+      upiVerified,
+      overridePrinter,
+      overrideMode,
+      idempotencyKey,
+    });
+    res.json(result);
+  } catch (err) {
+    if (err instanceof PaymentApprovalError) {
+      res.status(err.statusCode).json({ error: err.code });
+      return;
+    }
+    const msg = err instanceof Error ? err.message : 'PAYMENT_APPROVAL_FAILED';
+    res.status(msg.includes('UNIQUE') ? 409 : 400).json({ error: msg });
+  }
+});
+
+// Atomic VERIFY PAYMENT & PRINT (UPI — delegates to unified idempotent approval service)
 app.post('/api/admin/orders/:id/verify-payment-and-print', requireAdminAuth, (req: AdminAuthedRequest, res) => {
   const orderId = Number(req.params.id);
   const adminName = req.adminName || 'AVIRAJ Admin';
+  const adminRole = req.adminRole || 'CUSTOMER';
   const overridePrinter = String(req.body?.assigned_printer || '').trim().slice(0, 120);
-  const overrideMode = String(req.body?.print_mode || '').toUpperCase();
-
-  const tx = db.transaction(() => {
-    const order = db.prepare('SELECT * FROM print_orders WHERE id = ?').get(orderId) as PrintOrderRow | undefined;
-    if (!order) throw new Error('ORDER_NOT_FOUND');
-    if (order.cancelled_at || order.payment_status === 'EXPIRED') throw new Error('ORDER_CANCELLED_OR_EXPIRED');
-    if (order.payment_mode !== 'UPI_QR') throw new Error('NOT_A_UPI_ORDER');
-    if (!['SCREENSHOT_SUBMITTED', 'ADMIN_VERIFICATION_PENDING'].includes(order.payment_status)) {
-      throw new Error(`ORDER_NOT_AWAITING_VERIFICATION:${order.payment_status}`);
-    }
-
-    const s = getSettings();
-    const targetPrinter = overridePrinter || s.selected_printer_name;
-    const effectiveMode = overrideMode === 'DUPLEX' || overrideMode === 'SIMPLEX' ? overrideMode : order.print_mode;
-    const nowIso = new Date().toISOString();
-
-    db.prepare(
-      `UPDATE print_orders
-       SET payment_status = 'PAYMENT_APPROVED',
-           print_status = 'PRINT_QUEUED',
-           print_mode = ?,
-           verified_by_admin = ?,
-           verified_at = ?,
-           updated_at = datetime('now')
-       WHERE id = ?`,
-    ).run(effectiveMode, adminName, nowIso, orderId);
-
-    const jobInfo = db
-      .prepare(
-        `INSERT INTO print_jobs (
-          order_id, assigned_printer, printer_connection_mode, copies, print_mode, job_status, approved_by_admin
-        ) VALUES (?, ?, ?, ?, ?, 'QUEUED', ?)`,
-      )
-      .run(orderId, targetPrinter, s.printer_connection_mode, order.copies, effectiveMode, adminName);
-
-    logAudit('ADMIN', adminName, 'VERIFY_PAYMENT_AND_PRINT', orderId, {
-      order_code: order.order_code,
-      amount_paise: order.total_amount_paise,
-      upi_utr_reference: order.upi_utr_reference,
-      assigned_printer: targetPrinter,
-      print_mode: effectiveMode,
-      print_job_id: Number(jobInfo.lastInsertRowid),
-    });
-
-    recordOrderAccounting(orderId, {
-      assignedPrinter: targetPrinter,
-      printStatus: 'QUEUED',
-      verificationLevel: 'SUBMITTED',
-      actorAdmin: adminName,
-      upiVerified: true,
-    });
-
-    return { ok: true, print_job_id: Number(jobInfo.lastInsertRowid), assigned_printer: targetPrinter };
-  });
+  const rawMode = String(req.body?.print_mode || '').toUpperCase();
+  const overrideMode = rawMode === 'DUPLEX' || rawMode === 'SIMPLEX' ? rawMode : '';
+  const idempotencyKey = String(req.body?.idempotency_key || req.headers['x-idempotency-key'] || '').trim().slice(0, 128);
 
   try {
-    const result = tx.immediate();
+    const result = confirmOrderPaymentAndEnqueuePrint({
+      orderId,
+      actorId: adminName,
+      actorName: adminName,
+      actorRole: adminRole,
+      expectedMode: 'UPI_QR',
+      upiVerified: true,
+      overridePrinter,
+      overrideMode,
+      idempotencyKey,
+    });
     res.json(result);
   } catch (err) {
+    if (err instanceof PaymentApprovalError) {
+      res.status(err.statusCode).json({ error: err.code });
+      return;
+    }
     const msg = err instanceof Error ? err.message : 'VERIFICATION_FAILED';
     res.status(msg.includes('UNIQUE') || msg.includes('AWAITING') ? 409 : 400).json({ error: msg });
   }
@@ -1286,13 +1328,15 @@ app.post('/api/admin/orders/:id/reject-payment', requireAdminAuth, (req: AdminAu
   const tx = db.transaction(() => {
     const order = db.prepare('SELECT * FROM print_orders WHERE id = ?').get(orderId) as PrintOrderRow | undefined;
     if (!order) throw new Error('ORDER_NOT_FOUND');
-    if (!['SCREENSHOT_SUBMITTED', 'ADMIN_VERIFICATION_PENDING'].includes(order.payment_status)) {
+    if (!['PAYMENT_PENDING', 'SCREENSHOT_SUBMITTED', 'ADMIN_VERIFICATION_PENDING'].includes(order.payment_status)) {
       throw new Error('ORDER_NOT_AWAITING_VERIFICATION');
     }
 
     db.prepare(
       `UPDATE print_orders
        SET payment_status = 'PAYMENT_REJECTED',
+           canonical_payment_status = 'REJECTED',
+           canonical_print_status = 'WAITING_FOR_PAYMENT',
            payment_rejection_reason = ?,
            updated_at = datetime('now')
        WHERE id = ?`,
@@ -1301,79 +1345,46 @@ app.post('/api/admin/orders/:id/reject-payment', requireAdminAuth, (req: AdminAu
     logAudit('ADMIN', adminName, 'REJECT_PAYMENT', orderId, {
       order_code: order.order_code,
       reason,
+      canonical_payment_status: 'REJECTED',
     });
   });
 
   try {
     tx.immediate();
-    res.json({ ok: true });
+    res.json({ ok: true, canonical_payment_status: 'REJECTED', canonical_print_status: 'WAITING_FOR_PAYMENT' });
   } catch (err) {
     res.status(409).json({ error: err instanceof Error ? err.message : 'REJECT_FAILED' });
   }
 });
 
-// Atomic One-Click RECEIVED CASH & PRINT
+// Atomic One-Click RECEIVED CASH & PRINT (delegates to unified idempotent approval service)
 app.post('/api/admin/orders/:id/received-cash-and-print', requireAdminAuth, (req: AdminAuthedRequest, res) => {
   const orderId = Number(req.params.id);
   const adminName = req.adminName || 'AVIRAJ Admin';
+  const adminRole = req.adminRole || 'CUSTOMER';
   const overridePrinter = String(req.body?.assigned_printer || '').trim().slice(0, 120);
-  const overrideMode = String(req.body?.print_mode || '').toUpperCase();
-
-  const tx = db.transaction(() => {
-    const order = db.prepare('SELECT * FROM print_orders WHERE id = ?').get(orderId) as PrintOrderRow | undefined;
-    if (!order) throw new Error('ORDER_NOT_FOUND');
-    if (order.cancelled_at || order.payment_status === 'EXPIRED') throw new Error('ORDER_CANCELLED_OR_EXPIRED');
-    if (order.payment_mode !== 'CASH' || order.payment_status !== 'CASH_PENDING') {
-      throw new Error(`ORDER_NOT_CASH_PENDING:${order.payment_status}`);
-    }
-
-    const s = getSettings();
-    const targetPrinter = overridePrinter || s.selected_printer_name;
-    const effectiveMode = overrideMode === 'DUPLEX' || overrideMode === 'SIMPLEX' ? overrideMode : order.print_mode;
-    const nowIso = new Date().toISOString();
-
-    db.prepare(
-      `UPDATE print_orders
-       SET payment_status = 'CASH_RECEIVED',
-           print_status = 'PRINT_QUEUED',
-           print_mode = ?,
-           verified_by_admin = ?,
-           verified_at = ?,
-           updated_at = datetime('now')
-       WHERE id = ?`,
-    ).run(effectiveMode, adminName, nowIso, orderId);
-
-    const jobInfo = db
-      .prepare(
-        `INSERT INTO print_jobs (
-          order_id, assigned_printer, printer_connection_mode, copies, print_mode, job_status, approved_by_admin
-        ) VALUES (?, ?, ?, ?, ?, 'QUEUED', ?)`,
-      )
-      .run(orderId, targetPrinter, s.printer_connection_mode, order.copies, effectiveMode, adminName);
-
-    logAudit('ADMIN', adminName, 'RECEIVED_CASH_AND_PRINT', orderId, {
-      order_code: order.order_code,
-      amount_paise: order.total_amount_paise,
-      assigned_printer: targetPrinter,
-      print_mode: effectiveMode,
-      print_job_id: Number(jobInfo.lastInsertRowid),
-    });
-
-    recordOrderAccounting(orderId, {
-      assignedPrinter: targetPrinter,
-      printStatus: 'QUEUED',
-      verificationLevel: 'SUBMITTED',
-      actorAdmin: adminName,
-      cashConfirmed: true,
-    });
-
-    return { ok: true, print_job_id: Number(jobInfo.lastInsertRowid), assigned_printer: targetPrinter };
-  });
+  const rawMode = String(req.body?.print_mode || '').toUpperCase();
+  const overrideMode = rawMode === 'DUPLEX' || rawMode === 'SIMPLEX' ? rawMode : '';
+  const idempotencyKey = String(req.body?.idempotency_key || req.headers['x-idempotency-key'] || '').trim().slice(0, 128);
 
   try {
-    const result = tx.immediate();
+    const result = confirmOrderPaymentAndEnqueuePrint({
+      orderId,
+      actorId: adminName,
+      actorName: adminName,
+      actorRole: adminRole,
+      expectedMode: 'CASH',
+      cashConfirmed: true,
+      overridePrinter,
+      overrideMode,
+      idempotencyKey,
+    });
     res.json(result);
   } catch (err) {
+    if (err instanceof PaymentApprovalError) {
+      res.status(err.statusCode).json({ error: err.code });
+      return;
+    }
     const msg = err instanceof Error ? err.message : 'CASH_CONFIRM_FAILED';
     res.status(msg.includes('UNIQUE') || msg.includes('CASH_PENDING') ? 409 : 400).json({ error: msg });
   }
@@ -1470,7 +1481,10 @@ app.post('/api/admin/orders/:id/retry-print', requireAdminAuth, (req: AdminAuthe
     ).run(targetPrinter, orderId);
     db.prepare(
       `UPDATE print_orders
-       SET print_status = 'PRINT_QUEUED', print_error_message = NULL, updated_at = datetime('now')
+       SET print_status = 'PRINT_QUEUED',
+           canonical_print_status = 'QUEUED',
+           print_error_message = NULL,
+           updated_at = datetime('now')
        WHERE id = ?`,
     ).run(orderId);
 
@@ -1512,6 +1526,7 @@ app.post('/api/admin/orders/:id/cancel', requireAdminAuth, (req: AdminAuthedRequ
        SET cancelled_at = datetime('now'),
            payment_status = 'EXPIRED',
            print_status = CASE WHEN print_status IN ('COMPLETED') THEN print_status ELSE 'FAILED' END,
+           canonical_print_status = CASE WHEN print_status IN ('COMPLETED') THEN 'PRINTED' ELSE 'FAILED' END,
            print_error_message = 'Cancelled by Admin',
            updated_at = datetime('now')
        WHERE id = ?`,
@@ -3420,59 +3435,7 @@ app.post('/api/agent/heartbeat', requireAgentAuth, (req, res) => {
 
 app.post('/api/agent/jobs/claim-next', requireAgentAuth, (req, res) => {
   const agentId = String(req.body?.agent_id || 'counter-win10-1').slice(0, 80);
-
-  const claimTx = db.transaction(() => {
-    // STRICT GATE: Only approved UPI or confirmed Cash jobs can ever be claimed
-    const row = db
-      .prepare(
-        `SELECT j.id AS job_id, j.order_id, o.order_code, j.assigned_printer,
-                j.printer_connection_mode, j.copies, j.print_mode
-         FROM print_jobs j
-         INNER JOIN print_orders o ON o.id = j.order_id
-         WHERE j.job_status = 'QUEUED'
-           AND o.cancelled_at IS NULL
-           AND (
-             (o.payment_mode = 'UPI_QR' AND o.payment_status = 'PAYMENT_APPROVED')
-             OR
-             (o.payment_mode = 'CASH' AND o.payment_status = 'CASH_RECEIVED')
-           )
-         ORDER BY j.created_at ASC
-         LIMIT 1`,
-      )
-      .get() as
-      | {
-          job_id: number;
-          order_id: number;
-          order_code: string;
-          assigned_printer: string;
-          printer_connection_mode: string;
-          copies: number;
-          print_mode: string;
-        }
-      | undefined;
-
-    if (!row) return null;
-
-    db.prepare(
-      `UPDATE print_jobs
-       SET job_status = 'DISPATCHED', attempts = attempts + 1, updated_at = datetime('now')
-       WHERE id = ?`,
-    ).run(row.job_id);
-
-    db.prepare(
-      `UPDATE print_orders
-       SET print_status = 'PRINTING', updated_at = datetime('now')
-       WHERE id = ?`,
-    ).run(row.order_id);
-
-    logAudit('AGENT', agentId, 'JOB_CLAIMED', row.order_id, {
-      job_id: row.job_id,
-      assigned_printer: row.assigned_printer,
-    });
-    return row;
-  });
-
-  const job = claimTx.immediate();
+  const job = claimNextApprovedPrintJob(agentId);
   if (!job) {
     res.json({ job: null });
     return;
@@ -3532,49 +3495,28 @@ app.post('/api/agent/jobs/report-status', requireAgentAuth, (req, res) => {
   const spoolerJobId = b.spooler_job_id ? String(b.spooler_job_id).slice(0, 64) : null;
   const agentId = String(b.agent_id || 'counter-win10-1').slice(0, 80);
 
-  if (!jobId || !orderId || !['DISPATCHED', 'PRINTING', 'SPOOLER_SUBMITTED', 'COMPLETED', 'FAILED'].includes(status)) {
+  if (!jobId || !orderId) {
     res.status(400).json({ error: 'INVALID_AGENT_STATUS_PAYLOAD' });
     return;
   }
 
-  const orderPrintStatus = status === 'DISPATCHED' ? 'PRINTING' : status;
-
-  let ignoredTerminal = false;
-  const tx = db.transaction(() => {
-    const existingJob = db
-      .prepare('SELECT job_status FROM print_jobs WHERE id = ? AND order_id = ?')
-      .get(jobId, orderId) as { job_status: string } | undefined;
-    if (existingJob && ['COMPLETED', 'CANCELLED'].includes(existingJob.job_status)) {
-      ignoredTerminal = true;
+  try {
+    const result = recordAgentPrintJobStatus({
+      jobId,
+      orderId,
+      status,
+      spoolerJobId,
+      message,
+      agentId,
+    });
+    res.json(result);
+  } catch (err) {
+    if (err instanceof PaymentApprovalError) {
+      res.status(err.statusCode).json({ error: err.code });
       return;
     }
-
-    db.prepare(
-      `UPDATE print_jobs
-       SET job_status = ?, spooler_job_id = ?, spooler_message = ?, updated_at = datetime('now')
-       WHERE id = ? AND order_id = ?`,
-    ).run(status, spoolerJobId, message, jobId, orderId);
-
-    db.prepare(
-      `UPDATE print_orders
-       SET print_status = ?, print_error_message = ?, updated_at = datetime('now')
-       WHERE id = ?`,
-    ).run(orderPrintStatus, status === 'FAILED' ? message : null, orderId);
-
-    logAudit('AGENT', agentId, `PRINT_${status}`, orderId, {
-      job_id: jobId,
-      spooler_job_id: spoolerJobId,
-      message,
-    });
-
-    recordOrderAccounting(orderId, {
-      printStatus: status,
-      verificationLevel: status === 'COMPLETED' || status === 'SPOOLER_SUBMITTED' ? 'SPOOLED' : 'SUBMITTED',
-    });
-  });
-
-  tx.immediate();
-  res.json(ignoredTerminal ? { ok: true, ignored_terminal: true } : { ok: true });
+    res.status(400).json({ error: err instanceof Error ? err.message : 'STATUS_UPDATE_FAILED' });
+  }
 });
 
 // ============================================================================
@@ -3995,9 +3937,13 @@ function getBearerAdminSession(req: Request): { name: string } | null {
   const authHeader = String(req.headers.authorization || '');
   if (!authHeader.startsWith('Bearer ')) return null;
   const token = authHeader.slice(7).trim();
-  const payload = verifyAdminSessionToken(token);
-  if (!payload || payload.role !== 'ADMIN') return null;
-  return { name: payload.name || 'AVIRAJ Admin' };
+  try {
+    const payload = verifyAdminSessionToken(token);
+    if (!payload || !canApprovePayment(payload.role)) return null;
+    return { name: payload.name || 'AVIRAJ Admin' };
+  } catch {
+    return null;
+  }
 }
 
 function formatIdCardPublicRecord(r: IdCardRecordRow) {
